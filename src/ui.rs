@@ -11,6 +11,8 @@ const GREY: &str = "#909090";
 const DIM: &str = "#565656";
 const BG: &str = "#060606";
 pub struct Model {
+    pub updater: Option<crate::updates::Control>,
+    pub update_status: crate::updates::Status,
     pub tx: Sender<Command>,
     brand: rune::Pixels,
     pub draft: Settings,
@@ -39,6 +41,8 @@ pub struct Model {
 impl Model {
     pub fn new(tx: Sender<Command>, cfg: Settings) -> Self {
         Self {
+            updater: None,
+            update_status: Default::default(),
             tx,
             brand: rune::Pixels::from_rgba(
                 224,

@@ -6,6 +6,7 @@ mod library;
 mod picture;
 mod startup;
 mod ui;
+mod updates;
 mod windows;
 
 use engine::{Command, ReplayIndicator};
@@ -110,6 +111,10 @@ fn main() {
     ];
     spec.families = ("Archivo, Inter", "Consolas");
     let mut model = ui::Model::new(tx.clone(), cfg.clone());
+    let (control, updater) = updates::channel(!cfg.disable_updates);
+    if !test {
+        model.updater = Some(control);
+    }
     if !test && let Err(error) = startup::initialize() {
         model.message = format!("Could not configure Start with Windows: {error}");
     }
@@ -197,6 +202,7 @@ fn main() {
         app = app.on_close(|_, tx| tx.quit());
     }
     let handle = app.handle();
+    let updates = (!test).then(|| updater.run(handle.clone()));
     let worker = if test {
         thread::spawn(move || {
             for action in ["cold", "open", "close", "reopen", "release"] {
@@ -226,6 +232,7 @@ fn main() {
         })
     };
     app.run();
+    drop(updates);
     let _ = tx.send(Command::Quit);
     let _ = worker.join();
 }

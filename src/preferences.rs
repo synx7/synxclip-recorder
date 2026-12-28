@@ -751,12 +751,39 @@ fn app(s: &Model) -> El {
             52.,
             398.,
         ))
-        .child(txt("Send logs to support", 18., GREY).absolute(0., 469.))
-        .child(txt("Send logs…", 14., DIM).absolute(190., 472.))
+        .child(label("Updates", 0., 450.))
+        .child(
+            option("Automatic updates", !s.applied.disable_updates, |s| {
+                // Changing this preference must not commit staged encoder changes.
+                let mut saved = s.applied.clone();
+                saved.disable_updates = !saved.disable_updates;
+                if let Err(error) = saved.save() {
+                    s.message = error.to_string();
+                    return;
+                }
+                s.applied.disable_updates = saved.disable_updates;
+                s.draft.disable_updates = saved.disable_updates;
+                if let Some(worker) = &s.updater {
+                    worker.set(!saved.disable_updates);
+                }
+            })
+            .absolute(0., 468.),
+        )
+        .child(if s.update_status.can_check() {
+            link("check-updates", "Check now", true, 14., |s, _| {
+                if let Some(worker) = &s.updater {
+                    s.update_status = crate::updates::Status::Checking;
+                    worker.manual();
+                }
+            })
+            .absolute(265., 471.)
+        } else {
+            el()
+        })
         .child(label(
-            "Support uploads are unavailable. You can open the local logs below.",
-            0.,
-            498.,
+            &s.update_status.message(!s.applied.disable_updates),
+            52.,
+            515.,
         ))
         .child(
             row()
@@ -924,6 +951,12 @@ mod tests {
                 );
                 assert!((rect[1] - 88.).abs() < 1., "{w} {name} {rect:?}");
                 assert_eq!(rt.find("nav-App").unwrap().1, 348.);
+                if i == 6 {
+                    for key in ["Automatic updates", "check-updates"] {
+                        let (_, y) = rt.find(key).unwrap();
+                        assert!(y > 88. && y < h, "{key} at {y}");
+                    }
+                }
             }
         }
     }

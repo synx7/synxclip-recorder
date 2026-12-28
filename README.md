@@ -6,7 +6,7 @@ Record game replays, save the last few seconds with a hotkey, and trim clips in 
 
 Run the standalone executable directly. It is unsigned. Recording requires a compatible hardware H.264 encoder. For library thumbnails and trimming, make sure `ffmpeg.exe` and `ffprobe.exe` are on your PATH.
 
-Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. This build has no updater, telemetry, or account integration. On first launch, synxclip registers itself to start in the system tray at Windows sign-in for that user. Launching the EXE again reopens the existing recorder in the same Windows session. Turn it off under Settings > App > Start with Windows.
+Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. The optional updater uses GitHub CLI. The recorder has no telemetry or account requirement. On first launch, synxclip registers itself to start in the system tray at Windows sign-in for that user. Launching the EXE again reopens the existing recorder in the same Windows session. Turn it off under Settings > App > Start with Windows.
 
 ## First use
 
@@ -29,6 +29,16 @@ Local reconstruction of the replay recorder in Clip 1.0.1. The source in this fo
 - Start minimized controls manual launches. Start with Windows uses one per-user Run entry with `--startup` to skip loading the window, Moments and artwork at sign-in. Keep the executable in a stable location. Opening another copy leaves a working startup path intact. If the original file was moved, launching it in its new location repairs the path. Explicitly disabling startup persists across updates. Diagnostics are local. Error reporting and support uploads are disabled. Settings are separate under %LOCALAPPDATA%\synxclip. If the new settings file is missing, synxclip reads the previous ClipRune profile.
 - The editor and library use ffmpeg.exe and ffprobe.exe on PATH. The recorder itself writes MP4 directly. The library indexes the newest 500 local MP4 files. Visible saves update the index incrementally. While editing or minimized, saves are picked up when you return. In-memory caches reuse metadata, thumbnails and launcher covers until the files change. Selected previews and trim strips get priority over tile requests. This is a replay build. The recording shortcut toggles replay. Continuous manual recording and remote support services are unavailable. Automatic game detection watches the enabled executable paths. Foreground changes trigger a check immediately. A four-second fallback catches games opened in the background, with one-second checks if Windows could not install the foreground hook. When synxclip starts checks for that game at startup. When a game opens can wait for it.
 
+## Automatic updates
+
+Starting with v0.1.6, **Settings > App > Automatic updates** is on by default. The first check runs 15 seconds after launch, including tray startup. Further checks run every six hours, with a retry after one hour on failure. **Check now** checks and installs even with the switch off. The status below the switch shows the result.
+
+Updates require [GitHub CLI](https://cli.github.com/) installed in the standard Windows GitHub CLI folder under Program Files or the current user's local Programs folder. Run `gh auth login` with an account that can read the private synx7/synxclip-recorder repository. The CLI handles authentication. synxclip stores no token. If GitHub is unreachable or access is missing, recording still works.
+
+The updater trusts the [latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) in GitHub repository 1515679954. Publish a tag such as `v0.1.7` and attach `synxclip.exe` with the same Windows file version. Downloads must match the [asset size and SHA-256 digest](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) from GitHub and the synxclip product name. These checks rely on GitHub and the repository's publishers. Builds are unsigned.
+
+A verified update replaces the EXE on disk. The current replay continues until you quit. Save any wanted footage before quitting, then reopen the app or let it start at the next sign-in. Closing the window to the tray leaves the current version running. When started from the default per-user installation or Desktop, the updater also refreshes the other copy if both files were identical. A portable launch updates just that copy. The previous executable is kept in `%LOCALAPPDATA%\synxclip\updates\previous.exe.bak` or beside the EXE if Windows cannot move the backup.
+
 ## Rebuild and verify
 
 Use Windows x64, MSVC 2022 or newer with C++ tools and Windows SDK 10.0.26100, stable Rust MSVC, Git and network access to the locked dependencies. The release was tested with Rust 1.100.1. From PowerShell in this folder run
@@ -42,7 +52,7 @@ cargo run --release --example check_encoder -- target/sample.mp4 -1 5
 .\target\release\synxclip.exe --check-lifecycle
 ```
 
-The ignored tests require a hardware encoder, ffprobe and FFmpeg. They cover preview activation and suspension, both trim modes, decoded video and audio, and failed exports. The background save test posts a save message to the test process's own Windows queue twice with the UI closed and decodes both files. It uses generated frames and synthetic sound. The lifecycle check cycles open and closed windows twice with the recorder disabled. The sample writer refuses to overwrite an existing file.
+The optional GitHub upgrade test runs only when SYNXCLIP_TEST_OLD_EXE points to a trusted older local synxclip build. It starts a disposable copy in lifecycle test mode and verifies the download, replacement, second copy and backup. The ignored media tests require a hardware encoder, ffprobe and FFmpeg. They cover preview activation and suspension, both trim modes, decoded video and audio, and failed exports. The background save test posts a save message to the test process's own Windows queue twice with the UI closed and decodes both files. It uses generated frames and synthetic sound. The lifecycle check cycles open and closed windows twice with the recorder disabled. The sample writer refuses to overwrite an existing file.
 
 ## Verification scope
 

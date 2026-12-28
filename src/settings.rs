@@ -77,6 +77,8 @@ pub struct Settings {
     pub speed: i32,
     pub audio: i32,
     pub startup_tray: bool,
+    #[serde(default)]
+    pub disable_updates: bool,
     pub auto: bool,
     // Unlike an empty game list, a deliberate global opt-out survives discovery.
     #[serde(default)]
@@ -115,6 +117,7 @@ impl Default for Settings {
             speed: -1,
             audio: 1,
             startup_tray: false,
+            disable_updates: false,
             auto: false,
             manual_start: false,
             hide_idle_preview: false,
@@ -428,6 +431,7 @@ mod tests {
     fn extended_settings_roundtrip() {
         let mut s = Settings {
             seconds: 300,
+            disable_updates: true,
             gains: [-60, 6],
             fps: 240,
             height: 888,
