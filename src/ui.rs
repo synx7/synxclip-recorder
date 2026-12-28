@@ -21,7 +21,9 @@ pub struct Model {
     pub library: Library,
     pub live: Option<rune::Pixels>,
     recent: std::collections::VecDeque<(std::time::Instant, rune::Pixels)>,
-    pub hover_live: bool,
+    pub show_clip: bool,
+    pub catalog: Vec<crate::catalog::Game>,
+    catalog_request: u64,
     pub handle: Option<AppHandle<Model>>,
     page: usize,
     prefs: preferences::State,
@@ -47,7 +49,9 @@ impl Model {
             library: Library::default(),
             live: None,
             recent: Default::default(),
-            hover_live: false,
+            show_clip: false,
+            catalog: vec![],
+            catalog_request: 0,
             handle: None,
             page: if std::env::args().any(|a| a == "--settings") {
                 2
@@ -64,13 +68,34 @@ impl Model {
     pub fn toast(&mut self, text: String) {
         self.toast = Some((text, std::time::Instant::now()));
     }
+    pub fn load_catalog(&mut self) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.catalog_request += 1;
+        let id = self.catalog_request;
+        std::thread::spawn(move || {
+            let games = crate::catalog::scan();
+            handle.update(move |m, _| {
+                if m.catalog_request == id && m.handle.as_ref().is_some_and(|h| h.is_visible()) {
+                    m.catalog = games;
+                }
+            });
+        });
+    }
+    pub fn update_preview(&self) {
+        let cfg = &self.applied;
+        let _ = self
+            .tx
+            .send(Command::Preview(cfg.preview_allowed().then(|| cfg.clone())));
+    }
     pub fn clear_previews(&mut self) {
         self.live = None;
         self.recent.clear();
-        self.hover_live = false;
+        self.show_clip = false;
     }
     pub fn preview(&mut self, path: &std::path::Path, rgba: Vec<u8>) {
-        if path != self.status.target
+        if path != self.status.source()
             || !self
                 .handle
                 .as_ref()
@@ -79,9 +104,11 @@ impl Model {
             return;
         }
         let now = std::time::Instant::now();
-        if self.recent.back().is_none_or(|(t, _)| {
-            t.elapsed().as_secs_f64() >= (self.applied.seconds as f64 / 30.).max(0.9)
-        }) {
+        if self.status.active
+            && self.recent.back().is_none_or(|(t, _)| {
+                t.elapsed().as_secs_f64() >= (self.applied.seconds as f64 / 30.).max(0.9)
+            })
+        {
             let mut small = Vec::with_capacity(80 * 45 * 4);
             for row in rgba.as_chunks::<{ 640 * 4 }>().0.iter().skip(4).step_by(8) {
                 for px in row.as_chunks::<4>().0.iter().skip(4).step_by(8) {
@@ -100,7 +127,7 @@ impl Model {
         if status.active && !self.status.active && self.applied.audio & 1 != 0 {
             self.library.mute_for_capture();
         }
-        if self.status.target != status.target || !status.active {
+        if self.status.source() != status.source() || self.status.active != status.active {
             self.clear_previews();
         }
         let saved = status.result != self.status.result && status.result.starts_with("Saved ");
@@ -139,6 +166,13 @@ impl Model {
     }
     fn commit(&mut self) {
         let old = std::mem::replace(&mut self.applied, self.draft.clone());
+        if old.game != self.applied.game
+            || old.other_games != self.applied.other_games
+            || old.desktop != self.applied.desktop
+            || old.hide_idle_preview != self.applied.hide_idle_preview
+        {
+            self.update_preview();
+        }
         if old.keys != self.applied.keys {
             let _ = self.tx.send(Command::Bind(self.applied.keys));
         }
@@ -245,7 +279,6 @@ fn top(s: &Model, w: f32) -> El {
                 s.prefs.edit = None;
                 if i != s.page {
                     if s.page == 0 {
-                        s.hover_live = false;
                         s.library.pause();
                     }
                     s.page = i;
@@ -266,7 +299,7 @@ fn top(s: &Model, w: f32) -> El {
         if s.applied.desktop {
             "Recording desktop"
         } else {
-            "Recording game"
+            "Replay on"
         }
     } else if s.status.waiting {
         "Waiting for a game"
@@ -331,6 +364,11 @@ fn top(s: &Model, w: f32) -> El {
 pub fn timeline(s: &Model, w: f32) -> El {
     let length = s.applied.seconds;
     let track = w - 80.;
+    let elapsed = if s.status.active {
+        s.status.seconds.floor().min(length as f64) as u32
+    } else {
+        length
+    };
     let progress = (s.status.seconds / length as f64).clamp(0., 1.) as f32;
     let note = if s.status.active {
         format!("Save last {:.0} seconds", s.status.seconds)
@@ -367,16 +405,16 @@ pub fn timeline(s: &Model, w: f32) -> El {
                 .center_y()
                 .justify_between()
                 .child(txt(
-                    &format!("−{}:{:02}", length / 60, length % 60),
+                    &format!("−{}:{:02}", elapsed / 60, elapsed % 60),
                     12.,
                     DIM,
                 ))
-                .child(txt("Now", 12., DIM)),
+                .child(txt("Now", 12., if s.status.active { WHITE } else { DIM })),
         )
         .child(
             press("replay", &note, |s, _| {
                 if s.status.active {
-                    s.hover_live = false;
+                    s.show_clip = false;
                     s.save_clip()
                 } else if !s.busy() {
                     s.toggle()
@@ -397,25 +435,17 @@ pub fn timeline(s: &Model, w: f32) -> El {
                     .fill(c("#252525"))
                     .radius(6.),
             )
-            .on_hover_change(|m: &mut Model, on, _| m.hover_live = on && m.live.is_some())
             .child(film)
-            .child(
-                el().absolute(0., 4.)
-                    .size(track, 40.)
-                    .fill(Color::BLACK.alpha(if s.live.is_some() { 0.38 } else { 0. })),
-            )
-            .child(
-                el().absolute(0., 4.)
-                    .size(158., 40.)
-                    .radius(6.)
-                    .fill(Color::BLACK.alpha(if s.live.is_some() { 0.67 } else { 0. })),
-            )
             .child(el().w(16.))
-            .child(txt(&note, 12., if s.status.active { WHITE } else { DIM }))
+            .child(if s.status.active && s.live.is_some() {
+                el()
+            } else {
+                txt(&note, 12., if s.status.active { WHITE } else { DIM })
+            })
             .child(
-                el().absolute(track - 1., 0.)
+                el().absolute(track - 2., 0.)
                     .size(2., 48.)
-                    .fill(c(if s.status.active { WHITE } else { DIM })),
+                    .fill(c(if s.status.active { "#ff4136" } else { DIM })),
             ),
         )
 }
@@ -423,7 +453,15 @@ fn moments(s: &Model, w: f32, h: f32) -> El {
     if s.library.populated() {
         return library::moments(s, w, h);
     }
-    let info = if !s.status.key.is_empty() {
+    let info = if !s.status.active && !s.status.waiting {
+        if s.status.preview_error {
+            "Preview unavailable. Check that the selected game is visible.".into()
+        } else if s.live.is_some() {
+            "Live preview only. Start replay to save moments.".into()
+        } else {
+            "Open Games to choose a game, or start replay to wait for it.".into()
+        }
+    } else if !s.status.key.is_empty() {
         format!(
             "Press {} in a game to save the last {} seconds",
             s.status.key, s.applied.seconds
@@ -443,39 +481,81 @@ fn moments(s: &Model, w: f32, h: f32) -> El {
         .child(timeline(s, w))
 }
 pub fn live_image(s: &Model, w: f32) -> El {
-    let Some(px) = &s.live else {
+    let source = s.status.source();
+    if source.as_os_str().is_empty() {
         return el().absolute(0., 0.);
+    }
+    let mut hero = el().size(w, 466.).absolute(0., 0.).fill(Color::BLACK);
+    let art = s
+        .catalog
+        .iter()
+        .find(|g| windows::same_path(&g.path, source))
+        .and_then(|g| g.art.as_ref());
+    if let Some(px) = s.live.as_ref().or(art) {
+        hero = hero.pixels_fit(px, rune::SurfaceFit::Fill);
+    }
+    let active = s.status.active;
+    let length = s.applied.seconds;
+    let title = Settings::game_name(source);
+    let info = if s.status.minimized {
+        "Game minimized".into()
+    } else if s.live.is_none() {
+        "Waiting for game preview".into()
+    } else if active && s.status.height > 0 {
+        format!(
+            "Replay  \u{b7}  last {}:{:02}  \u{b7}  {}p {}",
+            length / 60,
+            length % 60,
+            s.status.height,
+            s.applied.fps
+        )
+    } else if active {
+        "Starting replay".into()
+    } else {
+        "Live preview  \u{b7}  Replay off".into()
     };
-    el().size(w, 466.)
-        .absolute(0., 0.)
-        .pixels_fit(px, rune::SurfaceFit::Fill)
-        .child(el().absolute(0., 0.).size(w, 466.).linear_gradient(
-            std::f32::consts::PI,
-            [
-                (0., Color::BLACK.alpha(0.94)),
-                (0.32, Color::BLACK.alpha(0.12)),
-                (0.68, Color::BLACK.alpha(0.30)),
-                (1., Color::BLACK),
-            ],
-        ))
-        .child(
-            display(&Settings::game_name(&s.status.target), 46., WHITE)
-                .w(w - 80.)
-                .truncate()
-                .absolute(40., 302.),
-        )
-        .child(
-            txt(
-                if s.status.note.starts_with("Game hidden") {
-                    "Game minimized  ·  Last frame"
-                } else {
-                    "Live replay"
-                },
-                14.,
-                WHITE,
-            )
-            .absolute(40., 365.),
-        )
+    let label = if active {
+        format!("Save last {length} seconds")
+    } else {
+        "Start replay".into()
+    };
+    let hint = if active {
+        &s.status.key
+    } else {
+        &s.status.toggle_key
+    };
+    hero.child(el().absolute(0., 0.).size(w, 466.).linear_gradient(
+        std::f32::consts::PI,
+        [
+            (0., Color::BLACK.alpha(0.94)),
+            (0.40, Color::BLACK.alpha(0.06)),
+            (0.58, Color::BLACK.alpha(0.35)),
+            (1., Color::BLACK),
+        ],
+    ))
+    .child(
+        display(&title, 70., WHITE)
+            .w(w - 460.)
+            .truncate()
+            .absolute(40., 283.),
+    )
+    .child(txt(&info, 14., GREY).absolute(40., 366.))
+    .child(
+        row()
+            .absolute(w - 430., 329.)
+            .size(390., 56.)
+            .center_y()
+            .gap(20.)
+            .child(el().grow(1.))
+            .child(txt(hint, 12., GREY))
+            .child(library::button("live-action", &label, 210., true, |m| {
+                if m.status.active {
+                    m.save_clip()
+                } else if !m.busy() {
+                    m.toggle()
+                }
+            })),
+    )
 }
 fn switch(key: &str, on: bool, f: impl Fn(&mut Model) + 'static) -> El {
     let name = if on { "Records" } else { "Won't record" };
@@ -496,28 +576,34 @@ fn switch(key: &str, on: bool, f: impl Fn(&mut Model) + 'static) -> El {
         .child(txt(name, 18., if on { WHITE } else { GREY }))
 }
 fn picker(s: &Model) -> El {
-    let mut area = col()
-        .gap(10.)
-        .child(link(
-            "choose",
-            "Add a game synxclip missed",
-            true,
-            20.,
-            |s, _| {
-                if !s.picker.is_empty() {
-                    s.picker.clear();
-                    return;
-                }
-                s.picker = windows::choices()
-                    .into_iter()
-                    .filter(|p| !s.draft.games().any(|g| g == p))
-                    .collect();
-                if s.picker.is_empty() {
-                    s.toast("Open the game to select its window.".into());
-                }
-            },
-        ))
-        .child(txt("Pick it from the apps running now", 14., GREY));
+    let mut area = col().gap(10.).child(
+        row()
+            .center_y()
+            .gap(20.)
+            .child(link(
+                "choose",
+                "Add a game synxclip missed",
+                true,
+                14.,
+                |s, _| {
+                    if !s.picker.is_empty() {
+                        s.picker.clear();
+                        return;
+                    }
+                    s.picker = windows::choices()
+                        .into_iter()
+                        .filter(|p| {
+                            !s.draft.games().any(|g| windows::same_path(g, p))
+                                && !s.catalog.iter().any(|g| windows::same_path(&g.path, p))
+                        })
+                        .collect();
+                    if s.picker.is_empty() {
+                        s.toast("Open the game to select its window.".into());
+                    }
+                },
+            ))
+            .child(txt("Pick it from the apps running now", 14., GREY)),
+    );
     for (i, p) in s.picker.iter().enumerate() {
         let path = p.clone();
         let title = p.file_name().unwrap_or_default().to_string_lossy();
@@ -543,49 +629,80 @@ fn picker(s: &Model) -> El {
 }
 fn games(s: &Model, w: f32, h: f32) -> El {
     let mut list = col()
-        .absolute(40., 88.)
-        .size(w - 80., h - 92.)
+        .absolute(40., 81.)
+        .size(w - 80., h - 85.)
         .scroll(ScrollSpec::default())
         .gap(22.)
+        .child(
+            col()
+                .h(110.)
+                .gap(6.)
+                .child(display("Games", 44., WHITE))
+                .child(txt(
+                    "synxclip records a game's window while one of these is open.",
+                    18.,
+                    GREY,
+                )),
+        )
         .child(txt("Your games", 14., GREY));
-    if s.draft.games().next().is_none() {
+    if s.draft.games().next().is_none() && s.catalog.is_empty() {
         list = list.child(display("No games found yet", 26., WHITE));
     }
-    for (idx, path) in s.draft.games().enumerate() {
+    let discovered = s
+        .catalog
+        .iter()
+        .filter(|g| !s.draft.games().any(|p| windows::same_path(p, &g.path)))
+        .map(|g| &g.path);
+    for (idx, path) in s.draft.games().chain(discovered).enumerate() {
+        let entry = s.catalog.iter().find(|g| windows::same_path(path, &g.path));
         let name = Settings::game_name(path);
+        let title = entry.map_or(name.as_str(), |g| &g.name);
         let (info, thumbnail) = s.library.game_summary(&name);
+        let art = entry.and_then(|g| g.art.as_ref());
         let mut cover = el().size(160., 90.).radius(8.).fill(c("#101010")).center();
-        let active = path == &s.status.target;
+        let active = windows::same_path(path, s.status.source());
         let live = s.live.as_ref().filter(|_| active);
         if let Some(library::Cover {
             index: i,
             generation: g,
             ..
-        }) = thumbnail
+        }) = thumbnail.filter(|_| art.is_none())
         {
             cover = cover
                 .key(format!("cover-{g}-{i}"))
                 .on_visible(move |s: &mut Model, on, _| s.library.cover_visible(i, g, on));
         }
-        if let Some(px) = live.or_else(|| thumbnail.and_then(|cover| cover.image)) {
-            cover = cover.pixels_fit(px, rune::SurfaceFit::Fill);
+        if let Some(px) = art
+            .or(live)
+            .or_else(|| thumbnail.and_then(|cover| cover.image))
+        {
+            cover = cover
+                .clip_rounded(8.)
+                .pixels_fit(px, rune::SurfaceFit::Fill);
         } else {
             cover = cover.child(display(&name.chars().take(1).collect::<String>(), 34., DIM));
         }
         let on = s.busy() && !s.applied.desktop && s.applied.enabled_games().any(|p| p == path);
         let path = path.clone();
-        let info = if active {
-            format!(
-                "{}  ·  {info}",
-                if s.status.note.starts_with("Game hidden") {
-                    "Minimized"
-                } else {
-                    "Recording"
-                }
-            )
-        } else {
-            info
-        };
+        let mut details = vec![];
+        if thumbnail.is_some() || active || entry.is_none() {
+            details.push(if thumbnail.is_some() {
+                info.as_str()
+            } else {
+                "No moments"
+            });
+        }
+        if active {
+            details.push(if s.status.minimized {
+                "minimized"
+            } else {
+                "playing now"
+            });
+        }
+        if let Some(g) = entry {
+            details.push(g.store);
+        }
+        let info = details.join("  \u{b7}  ");
         let text_width = (w - 440.).clamp(240., 470.);
         list = list.child(
             row()
@@ -597,15 +714,15 @@ fn games(s: &Model, w: f32, h: f32) -> El {
                     col()
                         .w(text_width)
                         .gap(8.)
-                        .child(display(&name, 26., WHITE).w(text_width).truncate())
-                        .child(txt(&info, 14., GREY)),
+                        .child(display(title, 28., WHITE).w(text_width).truncate())
+                        .child(txt(&info, 14., GREY).w(text_width).truncate()),
                 )
                 .child(switch(&format!("game-{idx}"), on, move |s| {
                     if s.applied.desktop && s.busy() {
                         s.message = "Stop desktop replay before switching to a game.".into();
                         return;
                     }
-                    let recording = s.status.target == path;
+                    let recording = windows::same_path(&s.status.target, &path);
                     if !s.busy() && !on {
                         let others: Vec<_> = s
                             .draft
@@ -641,8 +758,27 @@ fn games(s: &Model, w: f32, h: f32) -> El {
                 })),
         );
     }
-    list = list.child(picker(s));
-    list
+    list = list.child(picker(s).pt(6.)).child(el().h(6.)).child(
+        col()
+            .gap(12.)
+            .child(txt("Never record", 14., GREY))
+            .child(txt(
+                "synxclip ignores these apps, even when they are full screen.",
+                14.,
+                GREY,
+            )),
+    );
+    if s.draft.disabled_games.is_empty() {
+        list = list.child(txt(
+            "None yet. Only games you enable can start replay.",
+            14.,
+            DIM,
+        ));
+    }
+    for p in &s.draft.disabled_games {
+        list = list.child(txt(&Settings::game_name(p), 14., GREY));
+    }
+    list.child(el().h(22.))
 }
 #[path = "preferences.rs"]
 mod preferences;
@@ -712,4 +848,28 @@ pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
         );
     }
     root
+}
+
+#[test]
+fn changing_preview_sources_or_starting_replay_discards_old_frames() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let mut model = Model::new(tx, Settings::default());
+    let path = std::path::PathBuf::from(r"C:\Games\Game.exe");
+    let idle = Status {
+        preview_target: path.clone(),
+        ..Default::default()
+    };
+    model.receive(idle.clone());
+    model.live = Some(rune::Pixels::from_rgba(1, 1, vec![255; 4]));
+    model.receive(idle);
+    assert!(model.live.is_some());
+    model.receive(Status {
+        active: true,
+        target: path,
+        ..Default::default()
+    });
+    assert!(model.live.is_none());
+    model.live = Some(rune::Pixels::from_rgba(1, 1, vec![255; 4]));
+    model.receive(Status::default());
+    assert!(model.live.is_none());
 }

@@ -557,7 +557,18 @@ fn game_settings(s: &Model) -> El {
                 s.prefs.edit = None;
                 s.page = 1;
             })
-            .absolute(400., 42.),
+            .absolute(315., 42.),
+        )
+        .child(
+            option(
+                "Preview when replay is off",
+                !s.draft.hide_idle_preview,
+                |s| {
+                    s.draft.hide_idle_preview = !s.draft.hide_idle_preview;
+                    s.changed();
+                },
+            )
+            .absolute(500., 39.),
         )
 }
 fn open(s: &mut Model, path: std::path::PathBuf) {

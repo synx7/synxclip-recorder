@@ -79,6 +79,8 @@ pub struct Settings {
     pub startup_tray: bool,
     pub auto: bool,
     #[serde(default)]
+    pub hide_idle_preview: bool,
+    #[serde(default)]
     pub gains: [i32; 2],
     #[serde(default)]
     pub folder: Option<PathBuf>,
@@ -111,6 +113,7 @@ impl Default for Settings {
             audio: 1,
             startup_tray: false,
             auto: false,
+            hide_idle_preview: false,
             gains: [0; 2],
             folder: None,
             close: Close::Tray,
@@ -216,6 +219,9 @@ impl Settings {
         ((self.kbps as usize + 160) * 125 * (self.seconds as usize + 3) * 3 / 2)
             .clamp(16 << 20, 384 << 20)
     }
+    pub fn preview_allowed(&self) -> bool {
+        !self.hide_idle_preview && !self.desktop && self.game.is_absolute()
+    }
     pub fn enabled_games(&self) -> impl Iterator<Item = &PathBuf> {
         std::iter::once(&self.game)
             .chain(&self.other_games)
@@ -261,6 +267,12 @@ impl Settings {
         let name = game.file_stem().unwrap_or_default().to_string_lossy();
         if name.eq_ignore_ascii_case("FortniteClient-Win64-Shipping") {
             return "Fortnite".into();
+        }
+        if name.eq_ignore_ascii_case("RocketLeague") {
+            return "Rocket League".into();
+        }
+        if name.eq_ignore_ascii_case("FPSAimTrainer-Win64-Shipping") {
+            return "KovaaK's".into();
         }
         let name: String = name
             .chars()
@@ -385,4 +397,22 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn preview_requires_a_selected_game_and_respects_opt_out() {
+    let mut cfg = Settings::default();
+    assert!(!cfg.preview_allowed());
+    let game = PathBuf::from(r"C:\Games\Game.exe");
+    cfg.set_game(game.clone(), true);
+    assert!(cfg.preview_allowed());
+    assert!(!cfg.auto);
+    cfg.desktop = true;
+    assert!(!cfg.preview_allowed());
+    cfg.desktop = false;
+    cfg.hide_idle_preview = true;
+    assert!(!cfg.preview_allowed());
+    cfg.hide_idle_preview = false;
+    cfg.set_game(game, false);
+    assert!(!cfg.preview_allowed());
 }

@@ -190,17 +190,6 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=947f29f1830b3cbe9ac3ce450c071ee974880bd3#947f29f1830b3cbe9ac3ce450c071ee974880bd3"
 
 [[package]]
-name = "synxclip"
-version = "0.1.1"
-dependencies = [
- "cc",
- "rune",
- "serde",
- "serde_json",
- "windows-sys",
-]
-
-[[package]]
 name = "rune-core"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=947f29f1830b3cbe9ac3ce450c071ee974880bd3#947f29f1830b3cbe9ac3ce450c071ee974880bd3"
@@ -845,6 +834,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "synxclip"
+version = "0.1.2"
+dependencies = [
+ "cc",
+ "rune",
+ "serde",
+ "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

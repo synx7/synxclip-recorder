@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
+#include <wincodec.h>
+#include <algorithm>
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <mmdeviceapi.h>
@@ -83,4 +85,28 @@ extern "C" void clip_feedback(bool sound, bool notify) {
         Shell_NotifyIconW(NIM_DELETE,&data);
     }
     DestroyWindow(w);
+}
+// Read launcher artwork without requiring a separate FFmpeg installation.
+extern "C" bool clip_cover(const wchar_t* path, BYTE* rgba) {
+    Apartment apt;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICBitmapClipper> crop;
+    ComPtr<IWICBitmapScaler> scale;
+    ComPtr<IWICFormatConverter> convert;
+    UINT w=0,h=0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateDecoderFromFilename(path,nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder)) ||
+        FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) ||
+        w<16 || h<9 || w>16384 || h>16384) return false;
+    int cw=std::min(w,h*16/9), ch=std::min(h,w*9/16);
+    WICRect rect{(int(w)-cw)/2,(int(h)-ch)/2,cw,ch};
+    return SUCCEEDED(factory->CreateBitmapClipper(&crop)) && SUCCEEDED(crop->Initialize(frame.Get(),&rect)) &&
+        SUCCEEDED(factory->CreateBitmapScaler(&scale)) &&
+        SUCCEEDED(scale->Initialize(crop.Get(),320,180,WICBitmapInterpolationModeFant)) &&
+        SUCCEEDED(factory->CreateFormatConverter(&convert)) &&
+        SUCCEEDED(convert->Initialize(scale.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,
+                                      nullptr,0,WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(convert->CopyPixels(nullptr,320*4,320*180*4,rgba));
 }

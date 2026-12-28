@@ -866,7 +866,7 @@ fn clock(t: f64, precise: bool) -> String {
     }
 }
 
-fn button(
+pub(crate) fn button(
     key: &'static str,
     label: &str,
     w: f32,
@@ -944,7 +944,10 @@ fn tile(c: &Clip, i: usize, g: u64) -> El {
         .role("button")
         .label(c.title.clone())
         .focusable(true)
-        .on_press(move |m: &mut Model| m.library.select(i))
+        .on_press(move |m: &mut Model| {
+            m.show_clip = true;
+            m.library.select(i)
+        })
         .on_visible(move |m: &mut Model, on, _| {
             if m.library.generation == g {
                 m.library.visible(i, on)
@@ -1007,6 +1010,14 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
                 .child(strip),
         );
     }
+    if !s.show_clip && s.live.is_some() {
+        return el()
+            .size(w, h)
+            .fill(Color::BLACK)
+            .child(crate::ui::live_image(s, w))
+            .child(timeline(s, w))
+            .child(list);
+    }
     el().size(w, h)
         .fill(Color::BLACK)
         .child(backdrop(l, c, w, 466., false))
@@ -1039,8 +1050,11 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
             )
             .absolute(w - 128., 329.),
         )
-        .child(if s.hover_live {
-            crate::ui::live_image(s, w)
+        .child(if s.live.is_some() {
+            button("return-live", "Back to live", 120., false, |m| {
+                m.show_clip = false
+            })
+            .absolute(w - 172., 62.)
         } else {
             el().absolute(0., 0.)
         })

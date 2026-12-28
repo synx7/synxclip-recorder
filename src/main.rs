@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod catalog;
 mod engine;
 mod library;
 mod picture;
@@ -88,6 +89,8 @@ fn main() {
             }
         })
         .on_close(|s, _| {
+            let _ = s.tx.send(Command::Preview(None));
+            s.catalog.clear();
             s.library.clear();
             s.clear_previews();
         })
@@ -100,6 +103,8 @@ fn main() {
             m.handle = Some(callback);
             m.reload();
             m.window_opened();
+            m.update_preview();
+            m.load_catalog();
         });
     });
     let handle = app.handle();

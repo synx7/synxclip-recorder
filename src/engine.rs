@@ -16,6 +16,7 @@ use synxclip::{
 
 pub enum Command {
     Arm(Settings),
+    Preview(Option<Settings>),
     Apply(Settings),
     #[cfg(test)]
     TestHotkey,
@@ -34,6 +35,10 @@ pub enum Command {
 pub struct Status {
     pub active: bool,
     pub target: std::path::PathBuf,
+    pub preview_target: std::path::PathBuf,
+    pub preview_error: bool,
+    pub minimized: bool,
+    pub height: u16,
     pub waiting: bool,
     pub seconds: f64,
     pub bytes: usize,
@@ -43,6 +48,16 @@ pub struct Status {
     pub key: String,
     pub toggle_key: String,
     pub hook: bool,
+}
+
+impl Status {
+    pub fn source(&self) -> &std::path::Path {
+        if self.active {
+            &self.target
+        } else {
+            &self.preview_target
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,16 +109,20 @@ fn run_in(
     let mut state = Status::default();
     let mut armed: Option<Settings> = None;
     let mut session: Option<Session> = None;
+    // A visible, unarmed game preview has no encoder, audio or replay history.
+    let mut preview_cfg: Option<Settings> = None;
+    let mut idle: Option<Session> = None;
+    let mut declined = None;
     let mut writer: Option<thread::JoinHandle<()>> = None;
     let mut previous = Status::default();
     let mut last_indicator = ReplayIndicator::Off;
     let preview_queued = Arc::new(AtomicBool::new(false));
     loop {
-        let cmd = if session.is_some() {
+        let cmd = if session.is_some() || preview_cfg.is_some() || armed.is_some() {
             match rx.recv_timeout(
                 if ui.is_visible()
                     && ui.is_minimized() != Some(true)
-                    && !state.target.as_os_str().is_empty()
+                    && (!state.target.as_os_str().is_empty() || idle.is_some())
                 {
                     Duration::from_millis(500)
                 } else {
@@ -120,9 +139,17 @@ fn run_in(
                 Err(_) => break,
             }
         };
-        let mut discover = false;
+        let mut discover = cmd.is_none() && session.is_none() && armed.is_some();
         match cmd {
             Some(Command::Quit) => break,
+            Some(Command::Preview(cfg)) => {
+                if cfg != preview_cfg {
+                    idle = None;
+                    state.preview_target.clear();
+                    declined = None;
+                    preview_cfg = cfg;
+                }
+            }
             #[cfg(test)]
             Some(Command::TestHotkey) => events.as_ref().unwrap().test_hotkey(),
             #[cfg(test)]
@@ -156,6 +183,9 @@ fn run_in(
                 state.hook = h;
             }
             Some(Command::Arm(s)) if session.is_none() && armed.is_none() => {
+                idle = None;
+                declined = None;
+                state.preview_target.clear();
                 armed = Some(s);
                 state.note.clear();
                 state.result.clear();
@@ -227,6 +257,9 @@ fn run_in(
                 || cfg.desktop
                 || windows::still_target(s.hwnd, &state.target);
             if s.finished() || !target_alive {
+                if target_alive && !cfg.desktop {
+                    declined = Some(s.hwnd);
+                }
                 let success = s.stop();
                 state.note = if success { String::new() } else { s.note() };
                 // Honor a capture stop from Windows even if auto-start is enabled.
@@ -246,11 +279,41 @@ fn run_in(
             } else if let Some((hwnd, game)) = windows::find(s) {
                 state.target = game;
                 session = Some(Session::start(hwnd, s));
-            } else if !s.auto || !state.hook {
+            } else if !s.auto {
                 state.note = "Open the selected game first, then start replay.".into();
                 armed = None;
             }
         }
+        let visible = ui.is_visible() && ui.is_minimized() != Some(true);
+        if !visible || armed.is_some() {
+            idle = None;
+            state.preview_target.clear();
+        } else if let Some(cfg) = &preview_cfg {
+            if let Some(s) = &idle {
+                let alive = windows::still_target(s.hwnd, &state.preview_target);
+                if s.finished() || !alive {
+                    // Don't repeatedly reopen a source closed by Windows.
+                    if alive {
+                        declined = Some(s.hwnd);
+                    }
+                    idle = None;
+                    state.preview_target.clear();
+                }
+            }
+            if idle.is_none()
+                && let Some((hwnd, path)) = windows::find(cfg)
+                && declined != Some(hwnd)
+            {
+                declined = None;
+                state.preview_target = path;
+                idle = Some(Session::window_preview(hwnd));
+            }
+        }
+        state.preview_error = declined.is_some() && visible && armed.is_none();
+        state.minimized = session
+            .as_ref()
+            .or(idle.as_ref())
+            .is_some_and(|s| windows::minimized(s.hwnd));
         state.active = session.is_some();
         state.waiting = !state.active && armed.is_some();
         // A session exists before the encoder delivers its first keyframe. Check
@@ -263,12 +326,22 @@ fn run_in(
         }
         if let (Some(s), Some(buffer)) = (&session, stats) {
             state.note = s.note();
-            let visible = ui.is_visible() && ui.is_minimized() != Some(true);
+            state.height = s.height();
+            if visible || !previous.active {
+                (state.seconds, state.bytes) = buffer;
+            }
+        } else {
+            state.seconds = 0.;
+            state.bytes = 0;
+            state.height = 0;
+        }
+        if let Some(s) = session.as_ref().or(idle.as_ref()) {
             // Bound the cross-thread UI queue too, even during a blocking dialog.
             if (!visible || !preview_queued.load(Ordering::Acquire))
-                && let Some(data) = s.take_preview(visible && !state.target.as_os_str().is_empty())
+                && let Some(data) =
+                    s.take_preview(visible && !state.source().as_os_str().is_empty())
             {
-                let target = state.target.clone();
+                let target = state.source().to_owned();
                 preview_queued.store(true, Ordering::Release);
                 let queued = preview_queued.clone();
                 ui.update(move |m, _| {
@@ -276,12 +349,6 @@ fn run_in(
                     queued.store(false, Ordering::Release);
                 });
             }
-            if visible || !previous.active {
-                (state.seconds, state.bytes) = buffer;
-            }
-        } else {
-            state.seconds = 0.;
-            state.bytes = 0;
         }
         if (state.note != previous.note && !state.active && !state.note.is_empty())
             || (state.result != previous.result && state.result.starts_with("Save failed"))

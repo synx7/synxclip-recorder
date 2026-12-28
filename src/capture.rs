@@ -24,7 +24,7 @@ unsafe extern "C" {
         height: i32,
         ctx: *mut c_void,
         stop: Stop,
-        packet: extern "C" fn(*mut c_void, *const u8, usize, i64, i64, i32, i32, i32),
+        packet: Option<extern "C" fn(*mut c_void, *const u8, usize, i64, i64, i32, i32, i32)>,
         status: Status,
         preview: extern "C" fn(*mut c_void, *const u8, u32) -> i32,
     ) -> i32;
@@ -141,6 +141,21 @@ pub struct Session {
 }
 impl Session {
     pub fn start(hwnd: usize, s: &Settings) -> Self {
+        Self::spawn(hwnd, s, false)
+    }
+    pub fn window_preview(hwnd: usize) -> Self {
+        assert!(hwnd != 0 && hwnd != usize::MAX);
+        Self::spawn(
+            hwnd,
+            &Settings {
+                fps: 2,
+                audio: 0,
+                ..Settings::default()
+            },
+            true,
+        )
+    }
+    fn spawn(hwnd: usize, s: &Settings, preview_only: bool) -> Self {
         let ctx = Arc::new(Context {
             stop: AtomicBool::new(false),
             replay: Mutex::new(Replay::new(s.seconds, s.cap())),
@@ -148,7 +163,7 @@ impl Session {
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
             gains: AtomicU64::new(levels(s.gains)),
-            preview_enabled: AtomicBool::new(false),
+            preview_enabled: AtomicBool::new(preview_only),
             preview: Mutex::new(None),
         });
         let mut threads = Vec::new();
@@ -172,7 +187,7 @@ impl Session {
                     height,
                     Arc::as_ptr(&c).cast_mut().cast(),
                     stopping,
-                    video,
+                    if preview_only { None } else { Some(video) },
                     status,
                     preview,
                 )
@@ -218,6 +233,9 @@ impl Session {
             px[3] = 255;
         }
         Some(data)
+    }
+    pub fn height(&self) -> u16 {
+        self.ctx.replay.lock().unwrap().height()
     }
     pub fn stats(&self) -> (f64, usize) {
         let ring = self.ctx.replay.lock().unwrap();

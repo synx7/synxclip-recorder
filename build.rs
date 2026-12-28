@@ -28,6 +28,7 @@ fn main() {
         .compile("capture");
     for lib in [
         "windowsapp",
+        "windowscodecs",
         "d3d11",
         "dxgi",
         "mfplat",

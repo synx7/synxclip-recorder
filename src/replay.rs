@@ -57,6 +57,9 @@ impl Replay {
         }
     }
 
+    pub fn height(&self) -> u16 {
+        self.size.1
+    }
     pub fn bytes(&self) -> usize {
         self.used
     }

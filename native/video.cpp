@@ -186,7 +186,7 @@ struct Session {
         }
         if (w < 16 || h < 16)
             winrt::throw_hresult(E_INVALIDARG);
-        configure_processor();
+        if (packet) configure_processor();
     }
 
     void configure_processor() {
@@ -567,7 +567,8 @@ struct Session {
                     frame.Close();
                     source = size;
                     pool.Recreate(wrapped, Pixel::B8G8R8A8UIntNormalized, 2, source);
-                    configure_processor();
+                    if (packet) configure_processor();
+                    else monitor = {};
                     return;
                 }
                 check_hresult(frame.Surface().as<SurfaceAccess>()->GetInterface(IID_PPV_ARGS(bgra.put())));
@@ -579,6 +580,20 @@ struct Session {
             context->ClearRenderTargetView(test_target.get(), color);
         }
         sample_preview(bgra.get(), now);
+        if (!packet) {
+            if (frame) frame.Close();
+            // The independent preview worker can wait for its own copy. The
+            // recorder always polls with DO_NOT_WAIT on subsequent frames.
+            if (monitor.pending) {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                check_hresult(context->Map(monitor.staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
+                preview(ctx, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
+                context->Unmap(monitor.staging.get(), 0);
+                monitor.pending = false;
+            }
+            if (monitor_failed) winrt::throw_hresult(E_FAIL);
+            return;
+        }
         // Keep audio and video on the same timeline, using only two refreshes
         // per second if the game stops producing new images.
         if (!bgra && (!previous || now - last < second / 2))
@@ -622,6 +637,16 @@ struct Session {
 
     void run() {
         open_source();
+        if (!packet) {
+            stage = "previewing selected game window";
+            capture.StartCapture();
+            while (!stop(ctx) && !closed()) {
+                if (!IsIconic(window) && IsWindowVisible(window))
+                    submit(clock100(), false);
+                for (int i=0; i<10 && !stop(ctx); ++i) Sleep(50);
+            }
+            return;
+        }
         open_encoder();
         stage = "starting game capture";
         if (capture)
@@ -712,7 +737,7 @@ struct Runtime {
 
 extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, int height, void* ctx, int (*stop)(void*),
                           Packet packet, Status status, Preview preview) noexcept {
-    if (!stop || !packet || !status || fps < 1 || fps > 240 || kbps < 100 || kbps > 500000 ||
+    if (!stop || (!packet && (!preview || !hwnd || hwnd == UINTPTR_MAX)) || !status || fps < 1 || fps > 240 || kbps < 100 || kbps > 500000 ||
         quality_speed < -1 || quality_speed > 100 || height < 0 || height > 4320 || (height & 1))
         return E_INVALIDARG;
     const char* stage = "starting Media Foundation";

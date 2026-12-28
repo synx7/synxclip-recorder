@@ -2,6 +2,7 @@ use crate::engine::Command;
 use std::os::windows::ffi::OsStrExt;
 use synxclip::settings::Shortcut;
 unsafe extern "C" {
+    fn clip_cover(path: *const u16, rgba: *mut u8) -> bool;
     fn clip_startup(enable: i32, exe: *const u16) -> i32;
     fn clip_microphone(out: *mut u16, n: usize);
     fn clip_recycle(path: *const u16) -> bool;
@@ -9,6 +10,12 @@ unsafe extern "C" {
 }
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
+}
+pub fn cover(path: &Path) -> Option<rune::Pixels> {
+    let mut bytes = vec![0; 320 * 180 * 4];
+    // WIC writes exactly one 320x180 RGBA image before returning success.
+    unsafe { clip_cover(wide(path).as_ptr(), bytes.as_mut_ptr()) }
+        .then(|| rune::Pixels::from_rgba(320, 180, bytes))
 }
 // Same-directory publication without replacing an existing name. This also
 // works on removable filesystems that do not support NTFS hard links.
@@ -130,10 +137,16 @@ pub fn find(cfg: &synxclip::settings::Settings) -> Option<(usize, PathBuf)> {
     // closes, even if a different allowed game comes to the foreground.
     windows()
         .into_iter()
-        .find(|(_, p)| cfg.enabled_games().any(|g| g == p))
+        .find(|(_, p)| cfg.enabled_games().any(|g| same_path(g, p)))
+}
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+pub fn minimized(hwnd: usize) -> bool {
+    hwnd != 0 && hwnd != usize::MAX && unsafe { IsIconic(hwnd as HWND) != 0 }
 }
 pub fn still_target(hwnd: usize, game: &Path) -> bool {
-    executable(hwnd as HWND).as_deref() == Some(game)
+    executable(hwnd as HWND).is_some_and(|p| same_path(&p, game))
 }
 
 thread_local! {static TX: std::cell::OnceCell<mpsc::Sender<Command>>=const{std::cell::OnceCell::new()};}
