@@ -6,7 +6,7 @@ Record game replays, save the last few seconds with a hotkey, and trim clips in 
 
 Run the standalone executable directly. It is unsigned. Recording requires a compatible hardware H.264 encoder. For library thumbnails and trimming, make sure `ffmpeg.exe` and `ffprobe.exe` are on your PATH.
 
-Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. This build has no updater, telemetry, or account integration. Windows startup is opt-in.
+Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. This build has no updater, telemetry, or account integration. On first launch, synxclip registers itself to start at Windows sign-in for that user. Turn it off under Settings > App > Start with Windows.
 
 ## First use
 
@@ -26,7 +26,7 @@ Local reconstruction of the replay recorder in Clip 1.0.1. The source in this fo
 - The Game audio control includes all system output, including other applications. Each audio channel has a gain slider from −60 dB (mute) to +6 dB. The mic defaults off. Audio uses the default devices. Check the selection before enabling automatic capture. A failed input stops the session.
 - The default 30-second replay has a 44 MiB compressed packet budget. It discards whole keyframe groups, so saved duration may fall short by a keyframe interval, or more at the byte cap. One in-flight save can temporarily keep older packets alive. Saving holds the requested video boundary while delayed audio catches up.
 - Replay length (5 to 300 seconds) and audio levels can change live. Settings warns if the expected size exceeds the 384 MiB limit. Source, enabled audio devices, resolution, frame rate and encoder changes stage until stop and restart. Save wanted footage before stopping.
-- Start minimized applies on launching synxclip. Start with Windows registers the current executable in the current user’s Run key. Diagnostics are local. Error reporting and support uploads are disabled. Settings are separate under %LOCALAPPDATA%\synxclip. If the new settings file is missing, synxclip reads the previous ClipRune profile.
+- Start minimized applies on launching synxclip. Start with Windows uses one per-user Run entry. Keep the executable in a stable location. Opening another copy leaves a working startup path intact. If the original file was moved, launching it in its new location repairs the path. Explicitly disabling startup persists across updates. Diagnostics are local. Error reporting and support uploads are disabled. Settings are separate under %LOCALAPPDATA%\synxclip. If the new settings file is missing, synxclip reads the previous ClipRune profile.
 - The editor and library use ffmpeg.exe and ffprobe.exe on PATH. The recorder itself writes MP4 directly. The library indexes the newest 500 local MP4 files. This is a replay build. The recording shortcut toggles replay. Continuous manual recording and remote support services are unavailable. Automatic game detection watches the enabled executable paths. When synxclip starts checks for that game at startup. When a game opens can wait for it.
 
 ## Rebuild and verify

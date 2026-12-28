@@ -63,7 +63,7 @@ impl Model {
         std::thread::spawn(move || {
             let space = windows::space(&dir);
             let name = windows::microphone();
-            let startup = windows::startup(None).unwrap_or_default();
+            let startup = crate::startup::enabled().unwrap_or_default();
             handle.update(move |m, _| {
                 if m.prefs.request == id {
                     m.prefs.space = space;
@@ -711,7 +711,7 @@ fn app(s: &Model) -> El {
             option(
                 "Start with Windows",
                 s.prefs.startup,
-                |s| match windows::startup(Some(!s.prefs.startup)) {
+                |s| match crate::startup::set(!s.prefs.startup) {
                     Ok(v) => {
                         s.prefs.request += 1;
                         s.prefs.startup = v

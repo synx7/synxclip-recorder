@@ -3,7 +3,6 @@ use std::os::windows::ffi::OsStrExt;
 use synxclip::settings::Shortcut;
 unsafe extern "C" {
     fn clip_cover(path: *const u16, rgba: *mut u8) -> bool;
-    fn clip_startup(enable: i32, exe: *const u16) -> i32;
     fn clip_microphone(out: *mut u16, n: usize);
     fn clip_recycle(path: *const u16) -> bool;
     fn clip_feedback(sound: bool, notify: bool);
@@ -34,15 +33,6 @@ pub fn recycle(p: &Path) -> bool {
 pub fn feedback(sound: bool, notify: bool) {
     if sound || notify {
         thread::spawn(move || unsafe { clip_feedback(sound, notify) });
-    }
-}
-pub fn startup(enable: Option<bool>) -> std::io::Result<bool> {
-    let exe = std::env::current_exe()?;
-    let result = unsafe { clip_startup(enable.map_or(-1, i32::from), wide(&exe).as_ptr()) };
-    match enable {
-        None => Ok(result != 0),
-        Some(v) if result == 0 => Ok(v),
-        _ => Err(std::io::Error::from_raw_os_error(result)),
     }
 }
 pub fn microphone() -> String {

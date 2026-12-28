@@ -3,6 +3,7 @@ mod catalog;
 mod engine;
 mod library;
 mod picture;
+mod startup;
 mod ui;
 mod windows;
 
@@ -73,8 +74,12 @@ fn main() {
         include_bytes!("../assets/ArchivoSemiExpanded.ttf"),
     ];
     spec.families = ("Archivo, Inter", "Consolas");
+    let mut model = ui::Model::new(tx.clone(), cfg.clone());
+    if !test && let Err(error) = startup::initialize() {
+        model.message = format!("Could not configure Start with Windows: {error}");
+    }
     let mut app = spec
-        .with_state(ui::Model::new(tx.clone(), cfg.clone()))
+        .with_state(model)
         .titlebar(rune::Titlebar::new(46.0).controls(false))
         .on_close_request(|s, tx| {
             use synxclip::settings::Close;

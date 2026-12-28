@@ -15,22 +15,7 @@ struct Apartment {
     HRESULT hr = CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     ~Apartment() { if (SUCCEEDED(hr)) CoUninitialize(); }
 };
-constexpr auto runKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr auto app=L"synxclip";
-}
-
-extern "C" int clip_startup(int enable, const wchar_t* exe) {
-    std::wstring cmd=L"\""+std::wstring(exe)+L"\"";
-    if(enable<0) {
-        wchar_t value[32768]{};
-        DWORD size=sizeof(value);
-        return RegGetValueW(HKEY_CURRENT_USER,runKey,app,RRF_RT_REG_SZ,nullptr,value,&size)==ERROR_SUCCESS && cmd==value;
-    }
-    if(!enable) {
-        auto err=RegDeleteKeyValueW(HKEY_CURRENT_USER,runKey,app);
-        return err==ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
-    }
-    return RegSetKeyValueW(HKEY_CURRENT_USER,runKey,app,REG_SZ,cmd.c_str(),DWORD((cmd.size()+1)*sizeof(wchar_t)));
 }
 
 // Read the endpoint name without opening a stream.
