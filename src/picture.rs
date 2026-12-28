@@ -208,7 +208,13 @@ pub fn pane(s: &Model) -> El {
                 .child(source(false, !desktop))
                 .child(source(true, desktop)),
         )
-        .child(monitor(desktop, s.live.as_ref()));
+        .child(
+            monitor(desktop, s.live.as_ref())
+                .key("capture-monitor")
+                .on_visible(|m: &mut Model, visible, _| {
+                    m.capture_visible = visible;
+                }),
+        );
     if desktop {
         content = content.child(
             txt(

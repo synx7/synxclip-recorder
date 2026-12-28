@@ -14,9 +14,27 @@ use synxclip::{
     settings::{self, Settings, Shortcut},
 };
 
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Demand {
+    pub preview: bool,
+    pub timeline: bool,
+    pub covers: Option<Arc<std::collections::BTreeSet<std::path::PathBuf>>>,
+}
+impl Demand {
+    pub fn wants(&self, path: &std::path::Path) -> bool {
+        self.preview
+            && self
+                .covers
+                .as_ref()
+                .is_none_or(|paths| paths.iter().any(|p| windows::same_path(p, path)))
+    }
+}
+
 pub enum Command {
+    Open(bool),
     Arm(Settings),
     Preview(Option<Settings>),
+    Demand(Demand),
     Apply(Settings),
     #[cfg(test)]
     TestHotkey,
@@ -29,7 +47,7 @@ pub enum Command {
     Bind([Shortcut; 2]),
     Toggle,
     Quit,
-    Saved(String),
+    Saved(Result<(std::path::PathBuf, Option<std::fs::Metadata>), String>),
 }
 #[derive(Default, Clone, PartialEq)]
 pub struct Status {
@@ -111,6 +129,8 @@ fn run_in(
     let mut session: Option<Session> = None;
     // A visible, unarmed game preview has no encoder, audio or replay history.
     let mut preview_cfg: Option<Settings> = None;
+    let mut demand = Demand::default();
+    let mut retry = false;
     let mut idle: Option<Session> = None;
     let mut declined = None;
     let mut writer: Option<thread::JoinHandle<()>> = None;
@@ -118,30 +138,45 @@ fn run_in(
     let mut last_indicator = ReplayIndicator::Off;
     let preview_queued = Arc::new(AtomicBool::new(false));
     loop {
-        let cmd = if session.is_some() || preview_cfg.is_some() || armed.is_some() {
-            match rx.recv_timeout(
-                if ui.is_visible()
-                    && ui.is_minimized() != Some(true)
-                    && (!state.target.as_os_str().is_empty() || idle.is_some())
-                {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(1)
-                },
-            ) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-            }
-        } else {
-            match rx.recv() {
-                Ok(c) => Some(c),
-                Err(_) => break,
-            }
-        };
+        let cmd =
+            if session.is_some() || (demand.preview && preview_cfg.is_some()) || armed.is_some() {
+                match rx.recv_timeout(
+                    if session.is_none() && idle.is_none() && state.hook && !retry {
+                        // Foreground changes wake the worker immediately. Keep a fallback
+                        // for games opened in the background or before their title exists.
+                        Duration::from_secs(4)
+                    } else if demand.wants(state.source())
+                        && ui.is_visible()
+                        && ui.is_minimized() != Some(true)
+                        && (!state.target.as_os_str().is_empty() || idle.is_some())
+                    {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(1)
+                    },
+                ) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
+                }
+            };
+        // Some games acquire their title just after the foreground event.
+        retry = matches!(cmd, Some(Command::Foreground));
         let mut discover = cmd.is_none() && session.is_none() && armed.is_some();
         match cmd {
             Some(Command::Quit) => break,
+            Some(Command::Open(settings)) => {
+                if settings {
+                    ui.update(|m, tx| m.open_settings(tx));
+                }
+                ui.open();
+            }
+            Some(Command::Demand(wanted)) => demand = wanted,
             Some(Command::Preview(cfg)) => {
                 if cfg != preview_cfg {
                     idle = None;
@@ -229,10 +264,11 @@ fn run_in(
                                     {
                                         windows::feedback(sound, notify);
                                     }
-                                    let _ = done.send(Command::Saved(match result {
-                                        Ok(()) => format!("Saved {name}"),
-                                        Err(e) => format!("Save failed: {e}"),
-                                    }));
+                                    let _ = done.send(Command::Saved(result.map(|()| {
+                                        let file = path.join(name);
+                                        let metadata = file.symlink_metadata().ok();
+                                        (file, metadata)
+                                    })));
                                 }));
                             }
                             Err(e) => state.result = format!("Save failed: {e}"),
@@ -242,9 +278,29 @@ fn run_in(
                     }
                 }
             }
-            Some(Command::Saved(text)) => {
+            Some(Command::Saved(result)) => {
                 state.saving = false;
-                state.result = text;
+                state.result = match result {
+                    Ok((path, metadata)) => {
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        if ui.is_visible() {
+                            ui.update(move |m, _| {
+                                if path.parent() == Some(m.applied.directory().as_path()) {
+                                    let visible = m.handle.as_ref().is_some_and(|h| {
+                                        h.is_visible() && h.is_minimized() != Some(true)
+                                    });
+                                    m.library.saved(path, metadata, visible);
+                                }
+                            });
+                        }
+                        format!("Saved {name}")
+                    }
+                    Err(e) => format!("Save failed: {e}"),
+                };
                 if let Some(t) = writer.take() {
                     let _ = t.join();
                 }
@@ -285,15 +341,16 @@ fn run_in(
             }
         }
         let visible = ui.is_visible() && ui.is_minimized() != Some(true);
-        if !visible || armed.is_some() {
+        let preview_visible = visible && demand.preview;
+        if !preview_visible || armed.is_some() {
             idle = None;
             state.preview_target.clear();
         } else if let Some(cfg) = &preview_cfg {
             if let Some(s) = &idle {
                 let alive = windows::still_target(s.hwnd, &state.preview_target);
-                if s.finished() || !alive {
+                if s.finished() || !alive || !demand.wants(&state.preview_target) {
                     // Don't repeatedly reopen a source closed by Windows.
-                    if alive {
+                    if alive && s.finished() {
                         declined = Some(s.hwnd);
                     }
                     idle = None;
@@ -302,6 +359,7 @@ fn run_in(
             }
             if idle.is_none()
                 && let Some((hwnd, path)) = windows::find(cfg)
+                && demand.wants(&path)
                 && declined != Some(hwnd)
             {
                 declined = None;
@@ -309,7 +367,7 @@ fn run_in(
                 idle = Some(Session::window_preview(hwnd));
             }
         }
-        state.preview_error = declined.is_some() && visible && armed.is_none();
+        state.preview_error = declined.is_some() && preview_visible && armed.is_none();
         state.minimized = session
             .as_ref()
             .or(idle.as_ref())
@@ -327,7 +385,7 @@ fn run_in(
         if let (Some(s), Some(buffer)) = (&session, stats) {
             state.note = s.note();
             state.height = s.height();
-            if visible || !previous.active {
+            if (visible && demand.timeline) || !previous.active {
                 (state.seconds, state.bytes) = buffer;
             }
         } else {
@@ -337,9 +395,10 @@ fn run_in(
         }
         if let Some(s) = session.as_ref().or(idle.as_ref()) {
             // Bound the cross-thread UI queue too, even during a blocking dialog.
-            if (!visible || !preview_queued.load(Ordering::Acquire))
-                && let Some(data) =
-                    s.take_preview(visible && !state.source().as_os_str().is_empty())
+            let wanted =
+                visible && !state.source().as_os_str().is_empty() && demand.wants(state.source());
+            if (!wanted || !preview_queued.load(Ordering::Acquire))
+                && let Some(data) = s.take_preview(wanted)
             {
                 let target = state.source().to_owned();
                 preview_queued.store(true, Ordering::Release);

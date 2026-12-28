@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Command, Status},
+    engine::{Command, Demand, Status},
     library::{self, Library},
     picture, windows,
 };
@@ -24,6 +24,10 @@ pub struct Model {
     pub show_clip: bool,
     pub catalog: Vec<crate::catalog::Game>,
     catalog_request: u64,
+    artwork: std::sync::Arc<crate::catalog::Artwork>,
+    preview_demand: Demand,
+    visible_covers: std::sync::Arc<std::collections::BTreeSet<std::path::PathBuf>>,
+    pub capture_visible: bool,
     pub handle: Option<AppHandle<Model>>,
     page: usize,
     prefs: preferences::State,
@@ -52,6 +56,10 @@ impl Model {
             show_clip: false,
             catalog: vec![],
             catalog_request: 0,
+            artwork: Default::default(),
+            preview_demand: Default::default(),
+            visible_covers: Default::default(),
+            capture_visible: false,
             handle: None,
             page: if std::env::args().any(|a| a == "--settings") {
                 2
@@ -65,8 +73,22 @@ impl Model {
             picker: Vec::new(),
         }
     }
+    pub fn open_settings(&mut self, tx: &mut Tx) {
+        self.library.pause();
+        self.picker.clear();
+        self.prefs.edit = None;
+        self.page = 2;
+        self.resume_settings(tx);
+    }
     pub fn toast(&mut self, text: String) {
         self.toast = Some((text, std::time::Instant::now()));
+    }
+    pub fn clear_catalog(&mut self) {
+        self.catalog_request += 1;
+        self.catalog.clear();
+        self.artwork = Default::default();
+        self.capture_visible = false;
+        self.visible_covers = Default::default();
     }
     pub fn load_catalog(&mut self) {
         let Some(handle) = self.handle.clone() else {
@@ -74,8 +96,9 @@ impl Model {
         };
         self.catalog_request += 1;
         let id = self.catalog_request;
+        let artwork = self.artwork.clone();
         std::thread::spawn(move || {
-            let games = crate::catalog::scan(true);
+            let games = crate::catalog::scan(Some(&artwork));
             handle.update(move |m, _| {
                 if m.catalog_request == id && m.handle.as_ref().is_some_and(|h| h.is_visible()) {
                     // Merge into both copies without committing unrelated draft edits.
@@ -95,6 +118,33 @@ impl Model {
             });
         });
     }
+    fn demand(&self) -> Demand {
+        let timeline = self.page == 0 && !self.library.viewing();
+        let covers = (self.page == 1).then(|| self.visible_covers.clone());
+        let preview = !self.applied.desktop
+            && match self.page {
+                0 => timeline && (!self.show_clip || !self.library.populated()),
+                1 => !self.visible_covers.is_empty(),
+                _ => self.capture_visible && !self.draft.desktop,
+            };
+        Demand {
+            preview,
+            timeline,
+            covers,
+        }
+    }
+    pub fn can_return_to_live(&self) -> bool {
+        self.show_clip
+            && (self.live.is_some()
+                || !self.status.target.as_os_str().is_empty()
+                || self.applied.preview_allowed())
+    }
+    pub fn set_preview_demand(&mut self, wanted: Demand) {
+        if wanted != self.preview_demand {
+            self.preview_demand = wanted.clone();
+            let _ = self.tx.send(Command::Demand(wanted));
+        }
+    }
     pub fn update_preview(&self) {
         let cfg = &self.applied;
         let _ = self
@@ -107,7 +157,8 @@ impl Model {
         self.show_clip = false;
     }
     pub fn preview(&mut self, path: &std::path::Path, rgba: Vec<u8>) {
-        if path != self.status.source()
+        if !self.demand().wants(path)
+            || path != self.status.source()
             || !self
                 .handle
                 .as_ref()
@@ -140,13 +191,11 @@ impl Model {
             self.library.mute_for_capture();
         }
         if self.status.source() != status.source() || self.status.active != status.active {
-            self.clear_previews();
+            // Suspending an idle preview must not switch away from a selected clip.
+            self.live = None;
+            self.recent.clear();
         }
-        let saved = status.result != self.status.result && status.result.starts_with("Saved ");
         self.status = status;
-        if saved && self.handle.as_ref().is_some_and(|h| h.is_visible()) {
-            self.reload();
-        }
     }
     pub fn reload(&mut self) {
         if let Some(h) = self.handle.clone() {
@@ -681,15 +730,22 @@ fn games(s: &Model, w: f32, h: f32) -> El {
         let mut cover = el().size(160., 90.).radius(8.).fill(c("#101010")).center();
         let active = windows::same_path(path, s.status.source());
         let live = s.live.as_ref().filter(|_| active);
-        if let Some(library::Cover {
-            index: i,
-            generation: g,
-            ..
-        }) = thumbnail.filter(|_| art.is_none())
-        {
+        if art.is_none() {
+            let game = path.clone();
+            let clip = thumbnail.map(|c| (c.index, c.generation));
             cover = cover
-                .key(format!("cover-{g}-{i}"))
-                .on_visible(move |s: &mut Model, on, _| s.library.cover_visible(i, g, on));
+                .key(format!("cover-{}-{clip:?}", path.display()))
+                .on_visible(move |s: &mut Model, on, _| {
+                    let visible = std::sync::Arc::make_mut(&mut s.visible_covers);
+                    if on {
+                        visible.insert(game.clone());
+                    } else {
+                        visible.remove(&game);
+                    }
+                    if let Some((i, g)) = clip {
+                        s.library.cover_visible(i, g, on);
+                    }
+                });
         }
         if let Some(px) = art
             .or(live)
@@ -795,6 +851,23 @@ pub fn on_key(s: &mut Model, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
     preferences::on_key(s, e, tx)
 }
 pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
+    if s.library.deferred()
+        && s.handle
+            .as_ref()
+            .is_some_and(|h| h.is_visible() && h.is_minimized() != Some(true))
+    {
+        s.reload();
+    }
+    s.set_preview_demand(s.demand());
+    if s.page == 0
+        && (s.show_clip || s.live.is_none())
+        && !s.library.viewing()
+        && s.handle
+            .as_ref()
+            .is_some_and(|h| h.is_visible() && h.is_minimized() != Some(true))
+    {
+        s.library.ensure_poster();
+    }
     let mut changed = false;
     if let Some((_, start)) = &s.toast {
         let left = std::time::Duration::from_secs(3).saturating_sub(start.elapsed());
@@ -854,6 +927,48 @@ pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
         );
     }
     root
+}
+
+#[test]
+fn recording_can_resume_live_view_even_when_idle_previews_are_off() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let mut m = Model::new(tx, Settings::default());
+    m.applied.hide_idle_preview = true;
+    m.show_clip = true;
+    assert!(!m.can_return_to_live());
+    m.receive(Status {
+        active: true,
+        target: r"C:\Test\Game.exe".into(),
+        ..Default::default()
+    });
+    assert!(m.live.is_none() && m.can_return_to_live());
+    m.show_clip = false;
+    assert!(m.demand().preview && !m.can_return_to_live());
+}
+
+#[test]
+fn preview_demand_follows_visible_surfaces() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut m = Model::new(tx, Settings::default());
+    let game = std::path::PathBuf::from(r"C:\Test\X.exe");
+    assert!(m.demand().wants(&game) && m.demand().timeline);
+    m.page = 1;
+    assert!(!m.demand().wants(&game));
+    std::sync::Arc::make_mut(&mut m.visible_covers).insert(game.clone());
+    m.set_preview_demand(m.demand());
+    m.set_preview_demand(m.demand());
+    assert!(matches!(rx.try_recv(),Ok(Command::Demand(d)) if d.wants(&game) && !d.timeline));
+    assert!(rx.try_recv().is_err());
+    assert!(!m.demand().wants(std::path::Path::new(r"C:\Test\Y.exe")));
+    m.page = 2;
+    assert!(!m.demand().wants(&game));
+    m.capture_visible = true;
+    assert!(m.demand().wants(&game));
+    m.draft.desktop = true;
+    assert!(!m.demand().wants(&game));
+    m.applied.desktop = true;
+    m.page = 0;
+    assert!(!m.demand().wants(&game) && m.demand().timeline);
 }
 
 #[test]

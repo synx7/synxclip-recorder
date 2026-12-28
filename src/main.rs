@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod cache;
 mod catalog;
 mod engine;
 mod library;
@@ -51,15 +52,49 @@ fn only_buffering_has_a_red_tray_badge() {
     assert_eq!(active.rgba[..15 * 32 * 4], idle.rgba[..15 * 32 * 4]);
 }
 
+// Rune forwards later launches. It may permit another window if a process
+// hangs, so also hold a session-local lock for the recorder's lifetime.
+fn recorder_lock() -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dir = synxclip::settings::root();
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("recorder-{session}.lock")))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
 fn main() {
     rune::set_app_icon_resource(1);
     let test = std::env::args().any(|a| a == "--check-lifecycle");
+    let _lock = if test {
+        None
+    } else {
+        if !rune::single_instance("local.synxclip.recorder") {
+            return;
+        }
+        match recorder_lock() {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!("Cannot start another recorder: {error}");
+                return;
+            }
+        }
+    };
     let (tx, rx) = mpsc::channel();
     let cfg = if test {
         Settings::default()
     } else {
         let mut cfg = Settings::load();
-        let installed = catalog::scan(false);
+        let installed = catalog::scan(None);
         cfg.include_detected(installed.iter().map(|g| &g.path));
         cfg
     };
@@ -80,6 +115,12 @@ fn main() {
     }
     let mut app = spec
         .with_state(model)
+        .on_open_args(|s, launch, _| {
+            let settings = launch.args.iter().any(|a| a == "--settings");
+            if settings || !launch.args.iter().any(|a| a == "--startup") {
+                let _ = s.tx.send(Command::Open(settings));
+            }
+        })
         .titlebar(rune::Titlebar::new(46.0).controls(false))
         .on_close_request(|s, tx| {
             use synxclip::settings::Close;
@@ -98,7 +139,8 @@ fn main() {
         })
         .on_close(|s, _| {
             let _ = s.tx.send(Command::Preview(None));
-            s.catalog.clear();
+            s.clear_catalog();
+            s.set_preview_demand(Default::default());
             s.library.clear();
             s.clear_previews();
         })
@@ -145,7 +187,10 @@ fn main() {
         },
         _ => {}
     });
-    if tray.is_ok() && (cfg.startup_tray || test) && !std::env::args().any(|a| a == "--settings") {
+    if tray.is_ok()
+        && (cfg.startup_tray || test || std::env::args().any(|a| a == "--startup"))
+        && !std::env::args().any(|a| a == "--settings")
+    {
         app = app.windowless();
     }
     if tray.is_err() {

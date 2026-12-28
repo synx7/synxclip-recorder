@@ -1,4 +1,5 @@
 //! Local Moments. Decode only visible tiles, on one worker, without maintaining a disk cache.
+use crate::cache::{Cache, FileKey};
 use crate::ui::{Model, display, timeline, txt};
 use rune::{AppHandle, Color, Drag, El, Phase, Pixels, ScrollSpec, SurfaceFit, Tx, col, el, row};
 
@@ -8,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -39,7 +40,7 @@ struct Clip {
     cover_visible: Flag,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Meta {
     duration: f64,
     description: String,
@@ -68,7 +69,9 @@ pub struct Library {
     playing: bool,
     dirty: bool,
     muted: bool,
-    worker: Option<SyncSender<Job>>,
+    worker: Option<Worker>,
+    cached: Arc<Mutex<MediaCache>>,
+    ready: bool,
     active: Flag,
     request: Flag,
     note: String,
@@ -78,7 +81,116 @@ enum Job {
     Thumb(usize, PathBuf, Flag),
     Cover(usize, PathBuf, Flag),
     Poster(usize, PathBuf, Flag, f64),
-    Strip(usize, PathBuf, f64),
+    Strip(usize, PathBuf, Flag, f64),
+}
+
+// The channel is just a wakeup. Pending work is bounded by the visible tiles
+// and covers (at most one per clip each), one selected poster and one strip.
+struct Worker {
+    pending: Arc<Mutex<std::collections::VecDeque<(u64, Job)>>>,
+    wake: SyncSender<()>,
+}
+impl Worker {
+    fn new() -> (Self, mpsc::Receiver<()>) {
+        let (wake, recv) = mpsc::sync_channel(1);
+        (
+            Self {
+                pending: Default::default(),
+                wake,
+            },
+            recv,
+        )
+    }
+    fn push(&self, generation: u64, job: Job) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|(g, j)| {
+            *g == generation
+                && j.valid()
+                && !matches!(
+                    (&job, j),
+                    (Job::Poster(..), Job::Poster(..)) | (Job::Strip(..), Job::Strip(..))
+                )
+        });
+        if matches!(job, Job::Poster(..) | Job::Strip(..)) {
+            pending.push_front((generation, job));
+        } else {
+            pending.push_back((generation, job));
+        }
+        // Full means another wakeup is already pending. The job stays queued.
+        let _ = self.wake.try_send(());
+    }
+}
+impl Job {
+    fn valid(&self) -> bool {
+        let (Self::Thumb(_, _, f)
+        | Self::Cover(_, _, f)
+        | Self::Poster(_, _, f, _)
+        | Self::Strip(_, _, f, _)) = self;
+        f.load(Ordering::Acquire)
+    }
+}
+
+// 32 x 320x180 tiles plus one 1280x720 poster, at most 10.55 MiB of RGBA.
+#[derive(Default)]
+struct MediaCache {
+    meta: Cache<Meta, 500>,
+    tiles: Cache<Pixels, 32>,
+    poster: Cache<Pixels, 1>,
+}
+fn decode(
+    cache: &Mutex<MediaCache>,
+    path: &Path,
+    shape: (u32, u32),
+    position: f64,
+    flag: &Flag,
+) -> (Option<Meta>, Option<Pixels>) {
+    let key = FileKey::read(path);
+    let meta = if shape == STRIP {
+        None
+    } else {
+        let old = key.as_ref().and_then(|k| cache.lock().unwrap().meta.get(k));
+        Some(old.unwrap_or_else(|| {
+            let value = probe(path);
+            if value.duration > 0.
+                && let Some(k) = &key
+            {
+                cache.lock().unwrap().meta.insert(k.clone(), value.clone());
+            }
+            value
+        }))
+    };
+    if !flag.load(Ordering::Acquire) {
+        return (meta, None);
+    }
+    let initial = shape != STRIP && position == 0.;
+    let at = if initial {
+        meta.as_ref().map_or(0., |m| (m.duration * 0.25).min(1.))
+    } else {
+        position
+    };
+    // Failed probes must not poison the cache with a frame from the wrong time.
+    let key = key.filter(|_| initial && meta.as_ref().is_some_and(|m| m.duration > 0.));
+    if let Some(k) = &key {
+        let mut cache = cache.lock().unwrap();
+        let hit = if shape == TILE {
+            cache.tiles.get(k)
+        } else {
+            cache.poster.get(k)
+        };
+        if hit.is_some() {
+            return (meta, hit);
+        }
+    }
+    let pixels = frame(path, shape, at).map(|data| Pixels::from_rgba(shape.0, shape.1, data));
+    if let (Some(k), Some(px)) = (key, &pixels) {
+        let mut cache = cache.lock().unwrap();
+        if shape == TILE {
+            cache.tiles.insert(k, px.clone())
+        } else {
+            cache.poster.insert(k, px.clone())
+        }
+    }
+    (meta, pixels)
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +238,10 @@ impl Library {
         }
         if let Some(w) = &self.worker {
             c.cover_visible = Arc::new(AtomicBool::new(true));
-            let _ = w.try_send(Job::Cover(i, c.path.clone(), c.cover_visible.clone()));
+            w.push(
+                self.generation,
+                Job::Cover(i, c.path.clone(), c.cover_visible.clone()),
+            );
         }
     }
     pub fn viewing(&self) -> bool {
@@ -274,6 +389,7 @@ impl Library {
     }
 
     pub fn clear(&mut self) {
+        self.request.store(false, Ordering::Release);
         self.leave();
         self.active.store(false, Ordering::Release);
         let generation = self.generation.wrapping_add(1);
@@ -286,17 +402,56 @@ impl Library {
     pub fn bytes(&self) -> u64 {
         self.clips.iter().map(|c| c.size).sum()
     }
+    pub fn deferred(&self) -> bool {
+        self.dirty && !self.viewing()
+    }
+    pub fn saved(&mut self, path: PathBuf, metadata: Option<fs::Metadata>, visible: bool) {
+        if self.ready
+            && visible
+            && !self.viewing()
+            && let Some(m) = metadata.filter(|m| m.is_file())
+        {
+            self.insert_saved(make_clip(
+                m.modified().unwrap_or(UNIX_EPOCH),
+                path,
+                m.len(),
+                &local_time(SystemTime::now()).0,
+            ));
+        } else {
+            // Coalesce any number of saves while hidden, scanning or editing.
+            self.dirty = true;
+        }
+    }
+    fn insert_saved(&mut self, clip: Clip) {
+        // Indices can shift. Rebind visibility callbacks and reject old replies.
+        self.generation = self.generation.wrapping_add(1);
+        for c in &mut self.clips {
+            c.visible.store(false, Ordering::Release);
+            c.cover_visible.store(false, Ordering::Release);
+            c.thumb = None;
+            c.cover = None;
+        }
+        self.clips.retain(|c| c.path != clip.path);
+        let at = self.clips.partition_point(|c| c.modified > clip.modified);
+        self.clips.insert(at, clip);
+        self.clips.truncate(500);
+        self.groups = group_by_day(&self.clips);
+        self.select(0);
+    }
     pub fn refresh(&mut self, handle: AppHandle<Model>, directory: PathBuf) {
         if self.viewing() {
             self.dirty = true;
             return;
         }
+        let cached = self.cached.clone();
         self.clear();
+        self.cached = cached.clone();
         let generation = self.generation;
         let active = self.active.clone();
         active.store(true, Ordering::Release);
-        let (send, recv) = mpsc::sync_channel(32);
-        self.worker = Some(send);
+        let (worker, recv) = Worker::new();
+        let pending = worker.pending.clone();
+        self.worker = Some(worker);
         thread::spawn(move || {
             let entries = scan(&directory);
             let groups = group_by_day(&entries);
@@ -308,68 +463,66 @@ impl Library {
                 if l.generation != generation {
                     return;
                 }
+                l.ready = true;
                 l.clips = entries;
                 l.groups = groups;
                 if l.populated() {
                     l.select(0);
                 }
             });
-            while let Ok(job) = recv.recv() {
-                if !active.load(Ordering::Acquire) {
-                    break;
-                }
-                let cover = matches!(&job, Job::Cover(..));
-                let (i, path, flag, shape, position) = match job {
-                    Job::Cover(i, p, f) | Job::Thumb(i, p, f) => (i, p, f, TILE, 0.),
-                    Job::Poster(i, p, f, t) => (i, p, f, HERO, t),
-                    Job::Strip(i, p, d) => (i, p, active.clone(), STRIP, d),
-                };
-                if !flag.load(Ordering::Acquire) {
-                    continue;
-                }
-                let meta = (!cover && (shape == TILE || shape == HERO)).then(|| probe(&path));
-                let at = if shape != STRIP && position == 0. {
-                    meta.as_ref().map_or(0., |m| (m.duration * 0.25).min(1.))
-                } else {
-                    position
-                };
-                let data = frame(&path, shape, at);
-                if !active.load(Ordering::Acquire) || !flag.load(Ordering::Acquire) {
-                    continue;
-                }
-                handle.update(move |m, _| {
-                    let l = &mut m.library;
-                    if l.generation != generation || !flag.load(Ordering::Acquire) {
-                        return;
+            while recv.recv().is_ok() {
+                loop {
+                    let next = pending.lock().unwrap().pop_front();
+                    let Some((generation, job)) = next else { break };
+                    if !active.load(Ordering::Acquire) {
+                        break;
                     }
-                    let Some(c) = l.clips.get_mut(i) else {
-                        return;
+                    let cover = matches!(&job, Job::Cover(..));
+                    let (i, path, flag, shape, position) = match job {
+                        Job::Cover(i, p, f) | Job::Thumb(i, p, f) => (i, p, f, TILE, 0.),
+                        Job::Poster(i, p, f, t) => (i, p, f, HERO, t),
+                        Job::Strip(i, p, f, d) => (i, p, f, STRIP, d),
                     };
-                    if let Some(meta) = meta
-                        && meta.duration > 0.
-                    {
-                        if l.index == i && l.note.starts_with("Waiting for video") {
-                            l.note.clear();
-                        }
-                        c.meta = meta;
+                    if !flag.load(Ordering::Acquire) {
+                        continue;
                     }
-                    let pixels = data.map(|data| Pixels::from_rgba(shape.0, shape.1, data));
-                    if cover {
-                        c.cover = pixels;
-                    } else if shape == TILE {
-                        c.thumb = pixels;
-                    } else if l.index == i && shape == HERO {
-                        if pixels.is_some() {
-                            l.poster = pixels;
-                        } else {
-                            l.note = "Preview unavailable. Use Open to play externally.".into();
-                        }
-                    } else if l.index == i
-                        && let Some(t) = &mut l.trim
-                    {
-                        t.strip = pixels;
+                    let (meta, pixels) = decode(&cached, &path, shape, position, &flag);
+                    if !active.load(Ordering::Acquire) || !flag.load(Ordering::Acquire) {
+                        continue;
                     }
-                });
+                    handle.update(move |m, _| {
+                        let l = &mut m.library;
+                        if l.generation != generation || !flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(c) = l.clips.get_mut(i) else {
+                            return;
+                        };
+                        if let Some(meta) = meta
+                            && meta.duration > 0.
+                        {
+                            if l.index == i && l.note.starts_with("Waiting for video") {
+                                l.note.clear();
+                            }
+                            c.meta = meta;
+                        }
+                        if cover {
+                            c.cover = pixels;
+                        } else if shape == TILE {
+                            c.thumb = pixels;
+                        } else if l.index == i && shape == HERO {
+                            if pixels.is_some() {
+                                l.poster = pixels;
+                            } else {
+                                l.note = "Preview unavailable. Use Open to play externally.".into();
+                            }
+                        } else if l.index == i
+                            && let Some(t) = &mut l.trim
+                        {
+                            t.strip = pixels;
+                        }
+                    });
+                }
             }
         });
     }
@@ -383,20 +536,20 @@ impl Library {
         self.poster = None;
         self.note.clear();
         self.trim = None;
-        self.seek(0.);
+        self.request.store(false, Ordering::Release);
     }
 
-    fn seek(&mut self, pos: f64) {
-        self.request.store(false, Ordering::Release);
+    pub fn ensure_poster(&mut self) {
+        if self.clips.is_empty() || self.request.load(Ordering::Acquire) {
+            return;
+        }
         self.request = Arc::new(AtomicBool::new(true));
         if let Some(w) = &self.worker {
             let c = &self.clips[self.index];
-            let _ = w.try_send(Job::Poster(
-                self.index,
-                c.path.clone(),
-                self.request.clone(),
-                pos,
-            ));
+            w.push(
+                self.generation,
+                Job::Poster(self.index, c.path.clone(), self.request.clone(), 0.),
+            );
         }
     }
 
@@ -411,7 +564,10 @@ impl Library {
         }
         if let Some(w) = &self.worker {
             c.visible = Arc::new(AtomicBool::new(true));
-            let _ = w.try_send(Job::Thumb(i, c.path.clone(), c.visible.clone()));
+            w.push(
+                self.generation,
+                Job::Thumb(i, c.path.clone(), c.visible.clone()),
+            );
         }
     }
 
@@ -424,6 +580,8 @@ impl Library {
             self.note = "Waiting for video duration from ffprobe.".into();
             return;
         }
+        self.ensure_poster();
+        let c = &self.clips[self.index];
         self.note.clear();
         self.trim = Some(Trim {
             // A stream copy can retain invisible frames back to the last IDR.
@@ -433,7 +591,10 @@ impl Library {
             ..Default::default()
         });
         if let Some(w) = &self.worker {
-            let _ = w.try_send(Job::Strip(self.index, c.path.clone(), end));
+            w.push(
+                self.generation,
+                Job::Strip(self.index, c.path.clone(), self.request.clone(), end),
+            );
         }
         self.open_player(mute);
         self.scrub(0., false);
@@ -500,41 +661,43 @@ fn scan(dir: &Path) -> Vec<Clip> {
     files
         .into_iter()
         .take(500)
-        .map(|(date, path, size)| {
-            let (mut day, time) = local_time(date);
-            if day == today {
-                day = "Today".into();
-            }
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let (prefix, stamp) = stem
-                .split_once(" - Replay-")
-                .unwrap_or(("", stem.strip_prefix("Replay-").unwrap_or("")));
-            let trimmed = stamp.contains(" - trim ");
-            let title = if stamp
-                .split(" - trim ")
-                .next()
-                .is_some_and(|n| n.parse::<u64>().is_ok())
-            {
-                format!(
-                    "{} {time}{}",
-                    if prefix.is_empty() { "Replay" } else { prefix },
-                    if trimmed { " · Trim" } else { "" }
-                )
-            } else {
-                stem.to_string()
-            };
-            Clip {
-                game: prefix.to_string(),
-                path,
-                title,
-                day,
-                time,
-                size,
-                modified: Some(date),
-                ..Default::default()
-            }
-        })
+        .map(|(date, path, size)| make_clip(date, path, size, &today))
         .collect()
+}
+
+fn make_clip(date: SystemTime, path: PathBuf, size: u64, today: &str) -> Clip {
+    let (mut day, time) = local_time(date);
+    if day == today {
+        day = "Today".into();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let (prefix, stamp) = stem
+        .split_once(" - Replay-")
+        .unwrap_or(("", stem.strip_prefix("Replay-").unwrap_or("")));
+    let trimmed = stamp.contains(" - trim ");
+    let title = if stamp
+        .split(" - trim ")
+        .next()
+        .is_some_and(|n| n.parse::<u64>().is_ok())
+    {
+        format!(
+            "{} {time}{}",
+            if prefix.is_empty() { "Replay" } else { prefix },
+            if trimmed { " · Trim" } else { "" }
+        )
+    } else {
+        stem.to_string()
+    };
+    Clip {
+        game: prefix.to_string(),
+        path,
+        title,
+        day,
+        time,
+        size,
+        modified: Some(date),
+        ..Default::default()
+    }
 }
 
 // Keep display order based on the newest file in each group. Rebuild only
@@ -1050,7 +1213,7 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
             )
             .absolute(w - 128., 329.),
         )
-        .child(if s.live.is_some() {
+        .child(if s.can_return_to_live() {
             button("return-live", "Back to live", 120., false, |m| {
                 m.show_clip = false
             })
@@ -1409,6 +1572,54 @@ mod tests {
         d
     }
     #[test]
+    fn navigation_prioritizes_latest_requests_and_discards_stale_indices() {
+        let (worker, _rx) = Worker::new();
+        let live = Arc::new(AtomicBool::new(true));
+        for i in 0..64 {
+            worker.push(4, Job::Thumb(i, PathBuf::new(), live.clone()));
+        }
+        let old = Arc::new(AtomicBool::new(true));
+        worker.push(4, Job::Poster(2, PathBuf::new(), old.clone(), 0.));
+        old.store(false, Ordering::Release);
+        worker.push(4, Job::Poster(1, PathBuf::new(), live.clone(), 0.));
+        worker.push(4, Job::Strip(1, PathBuf::new(), live.clone(), 12.));
+        {
+            let queue = worker.pending.lock().unwrap();
+            assert_eq!(queue.len(), 66);
+            assert!(matches!(queue[0].1, Job::Strip(1, ..)));
+            assert!(matches!(queue[1].1, Job::Poster(1, ..)));
+        }
+        worker.push(5, Job::Thumb(0, PathBuf::new(), live));
+        assert_eq!(worker.pending.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn incremental_saves_keep_index_bounded_and_defer_hidden_work() {
+        let mut l = Library {
+            ready: true,
+            ..Default::default()
+        };
+        for i in 0..501 {
+            let date = UNIX_EPOCH + std::time::Duration::from_secs(i);
+            l.insert_saved(make_clip(
+                date,
+                format!("Test - Replay-{i}.mp4").into(),
+                i,
+                "",
+            ));
+        }
+        assert_eq!(l.clips.len(), 500);
+        assert_eq!(l.clips[0].size, 500);
+        assert_eq!(l.clips.last().unwrap().size, 1);
+        assert_eq!(l.groups.iter().map(Vec::len).sum::<usize>(), 500);
+        assert!(!l.request.load(Ordering::Acquire));
+        let g = l.generation;
+        l.saved("hidden.mp4".into(), None, false);
+        assert!(l.deferred());
+        assert_eq!(l.generation, g);
+        l.clear();
+        assert!(!l.deferred());
+    }
+    #[test]
     fn replace_preserves_source_and_never_clobbers_backup() {
         let d = dir("backup");
         let src = d.join("Game - Replay-111.mp4");
@@ -1471,6 +1682,26 @@ mod tests {
                 .success()
         );
         let original = fs::read(&src).unwrap();
+        let cache = Mutex::new(MediaCache::default());
+        let visible = Arc::new(AtomicBool::new(true));
+        let start = std::time::Instant::now();
+        let (info, image) = decode(&cache, &src, TILE, 0., &visible);
+        let cold = start.elapsed();
+        let id = image.unwrap().id();
+        assert!(info.unwrap().duration > 21.);
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let (info, image) = decode(&cache, &src, TILE, 0., &visible);
+            assert_eq!(image.unwrap().id(), id);
+            assert!(info.unwrap().duration > 21.);
+        }
+        eprintln!("thumbnail cold {cold:?}, 100 hits {:?}", start.elapsed());
+        let poster = decode(&cache, &src, HERO, 0., &visible).1.unwrap().id();
+        assert_ne!(poster, id);
+        assert_eq!(
+            decode(&cache, &src, HERO, 0., &visible).1.unwrap().id(),
+            poster
+        );
         let strip = frame(&src, STRIP, 22.).unwrap();
         for i in 0..10 {
             assert!(strip.as_chunks::<{ 1280 * 4 }>().0.iter().any(|row| {

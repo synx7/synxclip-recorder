@@ -96,6 +96,10 @@ fn executable(hwnd: HWND) -> Option<PathBuf> {
         (found != 0).then(|| PathBuf::from(OsString::from_wide(&path[..n as usize])))
     }
 }
+struct Search<'a> {
+    filter: Option<&'a synxclip::settings::Settings>,
+    results: Vec<(usize, PathBuf)>,
+}
 unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
     unsafe {
         if IsWindowVisible(hwnd) != 0
@@ -104,20 +108,32 @@ unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
             && let Some(path) = executable(hwnd)
         {
-            (*(data as *mut Vec<(usize, PathBuf)>)).push((hwnd as usize, path));
+            // EnumWindows calls synchronously, with the Search borrowed by windows().
+            let search = &mut *(data as *mut Search<'_>);
+            if let Some(cfg) = search.filter {
+                if cfg.enabled_games().any(|g| same_path(g, &path)) {
+                    search.results.push((hwnd as usize, path));
+                    return 0;
+                }
+            } else {
+                search.results.push((hwnd as usize, path));
+            }
         }
     }
     1
 }
-fn windows() -> Vec<(usize, PathBuf)> {
-    let mut list = Vec::new();
+fn windows(filter: Option<&synxclip::settings::Settings>) -> Vec<(usize, PathBuf)> {
+    let mut list = Search {
+        filter,
+        results: Vec::new(),
+    };
     unsafe {
         EnumWindows(Some(collect), &mut list as *mut _ as isize);
     }
-    list
+    list.results
 }
 pub fn choices() -> Vec<PathBuf> {
-    let mut paths: Vec<_> = windows().into_iter().map(|(_, path)| path).collect();
+    let mut paths: Vec<_> = windows(None).into_iter().map(|(_, path)| path).collect();
     paths.sort();
     paths.dedup();
     paths
@@ -125,9 +141,7 @@ pub fn choices() -> Vec<PathBuf> {
 pub fn find(cfg: &synxclip::settings::Settings) -> Option<(usize, PathBuf)> {
     // EnumWindows returns windows in Z order. Keep the current session until it
     // closes, even if a different allowed game comes to the foreground.
-    windows()
-        .into_iter()
-        .find(|(_, p)| cfg.enabled_games().any(|g| same_path(g, p)))
+    windows(Some(cfg)).into_iter().next()
 }
 pub use synxclip::settings::same_game as same_path;
 pub fn minimized(hwnd: usize) -> bool {

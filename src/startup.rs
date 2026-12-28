@@ -71,6 +71,11 @@ impl Startup {
     fn target(&self) -> io::Result<Option<PathBuf>> {
         Ok(read(self.run, APP)?.map(|s| {
             let mut path: Vec<_> = s.encode_wide().collect();
+            if let Some(bare) =
+                path.strip_suffix(&" --startup".encode_utf16().collect::<Vec<_>>()[..])
+            {
+                path.truncate(bare.len());
+            }
             if path.len() >= 2 && path.first() == Some(&34) && path.last() == Some(&34) {
                 path.pop();
                 path.remove(0);
@@ -81,7 +86,7 @@ impl Startup {
     fn register(&self, exe: &Path) -> io::Result<()> {
         let mut command = OsString::from("\"");
         command.push(exe);
-        command.push("\"");
+        command.push("\" --startup");
         write(self.run, APP, &command)
     }
     fn configure(&self, exe: &Path, choice: Option<bool>) -> io::Result<()> {
@@ -98,6 +103,13 @@ impl Startup {
             }
             Some(true) => self.register(exe)?,
             None if (first && target.is_none()) || moved => self.register(exe)?,
+            // Upgrade v0.1.4 only when this EXE owns the working registration.
+            None if target.as_deref() == Some(exe)
+                && read(self.run, APP)?
+                    .is_some_and(|s| !s.to_string_lossy().ends_with(" --startup")) =>
+            {
+                self.register(exe)?;
+            }
             _ => {}
         }
         if first {
@@ -147,6 +159,14 @@ fn first_run_move_second_copy_and_opt_out() -> io::Result<()> {
     );
     test.configure(&exe, None)?;
     assert_eq!(test.target()?.as_ref(), Some(&exe));
+    write(test.run, APP, format!("\"{}\"", exe.display()).as_ref())?;
+    test.configure(&exe, None)?;
+    assert!(
+        read(test.run, APP)?
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("\" --startup")
+    );
     test.configure(&old, None)?;
     assert_eq!(test.target()?.as_ref(), Some(&exe));
     test.configure(&exe, Some(false))?;

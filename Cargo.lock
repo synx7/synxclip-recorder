@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "synxclip"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cc",
  "rune",

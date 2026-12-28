@@ -1,5 +1,19 @@
 //! Discover installed games. Startup only needs paths, including when started in the tray.
-use crate::windows;
+use crate::{
+    cache::{Cache, FileKey},
+    windows,
+};
+
+pub type Artwork = std::sync::Mutex<Cache<rune::Pixels, 48>>;
+fn cover(cache: &Artwork, path: &Path) -> Option<rune::Pixels> {
+    let key = FileKey::read(path)?;
+    if let Some(px) = cache.lock().unwrap().get(&key) {
+        return Some(px);
+    }
+    let px = windows::cover(path)?;
+    cache.lock().unwrap().insert(key, px.clone());
+    Some(px)
+}
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -34,7 +48,7 @@ fn installations(input: &str) -> Vec<Value> {
         .collect()
 }
 
-fn epic(root: &Path, games: &mut Vec<Game>, artwork: bool) {
+fn epic(root: &Path, games: &mut Vec<Game>, artwork: Option<&Artwork>) {
     let Some(entries) = read(&root.join("installations.jsonl")) else {
         return;
     };
@@ -72,6 +86,7 @@ fn epic(root: &Path, games: &mut Vec<Game>, artwork: bool) {
             continue;
         }
         let art = artwork
+            .is_some()
             .then(|| &item["keyImages"])
             .and_then(|v| v.as_array())
             .and_then(|keys| {
@@ -94,8 +109,7 @@ fn epic(root: &Path, games: &mut Vec<Game>, artwork: bool) {
                 ]
                 .map(|p| base.join(p)),
             )
-            .filter(|f| artwork && f.is_file())
-            .find_map(|p| windows::cover(&p));
+            .find_map(|p| cover(artwork?, &p));
         let name = item["title"]
             .as_str()
             .map(str::to_owned)
@@ -114,7 +128,7 @@ fn fields(text: &str) -> impl Iterator<Item = (&str, &str)> {
         Some((parts.nth(1)?, parts.nth(1)?))
     })
 }
-fn steam(root: &Path, games: &mut Vec<Game>, artwork: bool) {
+fn steam(root: &Path, games: &mut Vec<Game>, artwork: Option<&Artwork>) {
     let folders = read(&root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
     let mut libraries = vec![root.to_owned()];
     for (_, value) in fields(&folders).filter(|(k, _)| *k == "path") {
@@ -162,8 +176,7 @@ fn steam(root: &Path, games: &mut Vec<Game>, artwork: bool) {
             let cache = root.join("appcache/librarycache").join(id);
             let art = ["header.jpg", "library_hero.jpg", "library_600x900.jpg"]
                 .iter()
-                .filter(|_| artwork)
-                .find_map(|f| windows::cover(&cache.join(f)));
+                .find_map(|f| cover(artwork?, &cache.join(f)));
             games.push(Game {
                 path,
                 name: name.to_string(),
@@ -173,7 +186,7 @@ fn steam(root: &Path, games: &mut Vec<Game>, artwork: bool) {
         }
     }
 }
-pub fn scan(artwork: bool) -> Vec<Game> {
+pub fn scan(artwork: Option<&Artwork>) -> Vec<Game> {
     let mut games = Vec::new();
     if let Some(root) = env::var_os("LOCALAPPDATA") {
         epic(

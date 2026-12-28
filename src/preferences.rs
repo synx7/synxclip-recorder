@@ -917,6 +917,11 @@ mod tests {
                 }
                 let rect = rt.presented(&format!("section-{name}")).unwrap().0;
                 assert_eq!(rt.state.prefs.active, i, "{w} {name} {rect:?}");
+                assert_eq!(
+                    rt.state.demand().preview,
+                    i == 0,
+                    "preview at {name} ({w}px)"
+                );
                 assert!((rect[1] - 88.).abs() < 1., "{w} {name} {rect:?}");
                 assert_eq!(rt.find("nav-App").unwrap().1, 348.);
             }
