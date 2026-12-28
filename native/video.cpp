@@ -1,0 +1,736 @@
+// The primary monitor is selected only by an explicit desktop request.
+// Never substitute a desktop source when a game closes.
+// All objects live on the recorder thread; the UI can go away independently.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11_4.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mferror.h>
+#include <mftransform.h>
+#include <codecapi.h>
+#include <icodecapi.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <array>
+#include <atomic>
+#include <memory>
+
+namespace {
+using winrt::check_hresult;
+using winrt::com_ptr;
+using namespace winrt::Windows::Graphics;
+using namespace winrt::Windows::Graphics::Capture;
+using Device = winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+using Pixel = winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
+using SurfaceAccess = ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
+using Packet = void (*)(void*, const uint8_t*, size_t, int64_t, int64_t, int, int, int);
+using Preview = int (*)(void*, const uint8_t*, unsigned);
+using Status = void (*)(void*, const char*);
+constexpr int64_t second = 10'000'000;
+int64_t clock100() {
+    static const LONGLONG freq = []() {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    LARGE_INTEGER n;
+    QueryPerformanceCounter(&n);
+    return n.QuadPart / freq * second + (n.QuadPart % freq) * second / freq;
+}
+
+struct Session {
+    HWND window;
+    int fps, bitrate, speed, height_cap;
+    void* ctx;
+    int (*stop)(void*);
+    Packet packet;
+    Status status;
+    Preview preview;
+    // The preview has its own output transform. Never change the encoder's
+    // color space, submit an extra encode, or wait for a readback fence.
+    struct Monitor {
+        com_ptr<ID3D11VideoProcessorEnumerator> formats;
+        com_ptr<ID3D11VideoProcessor> processor;
+        com_ptr<ID3D11Texture2D> target, staging;
+        com_ptr<ID3D11VideoProcessorOutputView> output;
+        bool pending = false;
+    } monitor;
+    bool monitor_failed = false;
+    int64_t next_preview = 0;
+    const char* stage = "initializing";
+    int w = 1280, h = 720;
+    com_ptr<ID3D11Device> device;
+    com_ptr<ID3D11DeviceContext> context;
+    com_ptr<ID3D11VideoDevice> video;
+    com_ptr<ID3D11VideoContext> processing;
+    com_ptr<ID3D11VideoProcessorEnumerator> formats;
+    com_ptr<ID3D11VideoProcessor> processor;
+    com_ptr<ID3D11Texture2D> test_image;
+    com_ptr<ID3D11RenderTargetView> test_target;
+    Device wrapped{nullptr};
+    GraphicsCaptureItem item{nullptr};
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession capture{nullptr};
+    SizeInt32 source{};
+    // WGC can close independently (for example via the system capture controls).
+    // Only the flag crosses threads; the event handler never touches Session.
+    std::shared_ptr<std::atomic_bool> ended = std::make_shared<std::atomic_bool>(false);
+    struct View {
+        ID3D11Texture2D* texture = nullptr; // kept alive by view
+        com_ptr<ID3D11VideoProcessorOutputView> view;
+    };
+    std::array<View, 8> targets{};
+    com_ptr<IMFDXGIDeviceManager> manager;
+    com_ptr<IMFVideoSampleAllocatorEx> allocator;
+    com_ptr<IMFActivate> activation;
+    com_ptr<IMFTransform> encoder;
+    com_ptr<IMFMediaEventGenerator> events;
+    com_ptr<ICodecAPI> codec;
+    com_ptr<IMFSample> previous;
+    unsigned credits = 0;
+    int64_t origin = 0, last = 0, last_request = 0, last_output = -1, last_idr = 0;
+    bool drained = false, force_next_image = true;
+    MFT_OUTPUT_STREAM_INFO info{};
+    std::vector<uint8_t> sps, pps, augmented;
+
+    ~Session() noexcept {
+        try {
+            if (capture)
+                capture.Close();
+        } catch (...) {
+        }
+        try {
+            if (pool)
+                pool.Close();
+        } catch (...) {
+        }
+        if (encoder) {
+            encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        if (activation)
+            activation->ShutdownObject();
+    }
+
+    bool desktop() const { return reinterpret_cast<uintptr_t>(window) == UINTPTR_MAX; }
+    bool closed() const { return ended->load() || (window && !desktop() && !IsWindow(window)); }
+
+    void open_source() {
+        stage = "D3D11 hardware device";
+        check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                        nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, context.put()));
+        context.as<ID3D11Multithread>()->SetMultithreadProtected(TRUE);
+        video = device.as<ID3D11VideoDevice>();
+        processing = context.as<ID3D11VideoContext>();
+        if (window) {
+            stage = desktop() ? "opening primary monitor" : "opening selected window";
+            if (closed() || !GraphicsCaptureSession::IsSupported())
+                winrt::throw_hresult(E_INVALIDARG);
+            auto factory = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+            if (desktop()) {
+                auto monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+                if (!monitor)
+                    winrt::throw_hresult(E_INVALIDARG);
+                check_hresult(factory->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
+                                                         winrt::put_abi(item)));
+            } else {
+                check_hresult(factory->CreateForWindow(window, winrt::guid_of<GraphicsCaptureItem>(),
+                                                       winrt::put_abi(item)));
+            }
+            item.Closed([flag = ended](auto const&, auto const&) { flag->store(true); });
+            source = item.Size();
+            if (source.Width < 16 || source.Height < 16)
+                winrt::throw_hresult(E_INVALIDARG);
+            check_hresult(CreateDirect3D11DeviceFromDXGIDevice(
+                device.as<IDXGIDevice>().get(), reinterpret_cast<IInspectable**>(winrt::put_abi(wrapped))));
+            pool = Direct3D11CaptureFramePool::CreateFreeThreaded(wrapped, Pixel::B8G8R8A8UIntNormalized, 2,
+                                                                  source);
+            capture = pool.CreateCaptureSession(item);
+            // Older Windows builds lack this control. The local scheduler still caps FPS.
+            try {
+                capture.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{second / fps});
+            } catch (winrt::hresult_error const&) {
+            }
+        } else {
+            stage = "synthetic test surface";
+            // Exercise the same GPU downscaler during synthetic tests.
+            source = height_cap ? SizeInt32{1920, 1080} : SizeInt32{w, h};
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = source.Width;
+            desc.Height = source.Height;
+            desc.ArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            check_hresult(device->CreateTexture2D(&desc, nullptr, test_image.put()));
+            check_hresult(device->CreateRenderTargetView(test_image.get(), nullptr, test_target.put()));
+        }
+        // Keep the encoder size fixed for this replay. Round to even NV12
+        // dimensions and never enlarge a source smaller than the selected cap.
+        w = source.Width & ~1;
+        h = source.Height & ~1;
+        if (height_cap > 0 && h > height_cap) {
+            h = height_cap;
+            w = int((int64_t(source.Width) * h + source.Height) / (2LL * source.Height)) * 2;
+        }
+        if (w < 16 || h < 16)
+            winrt::throw_hresult(E_INVALIDARG);
+        configure_processor();
+    }
+
+    void configure_processor() {
+        stage = "D3D11 BGRA to NV12 video processor";
+        targets = {};
+        monitor = {};
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC d{};
+        d.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        d.InputFrameRate = d.OutputFrameRate = {UINT(fps), 1};
+        d.InputWidth = source.Width;
+        d.InputHeight = source.Height;
+        d.OutputWidth = w;
+        d.OutputHeight = h;
+        d.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        check_hresult(video->CreateVideoProcessorEnumerator(&d, formats.put()));
+        check_hresult(video->CreateVideoProcessor(formats.get(), 0, processor.put()));
+        auto p = processor.get();
+        processing->VideoProcessorSetStreamAutoProcessingMode(p, 0, FALSE);
+        processing->VideoProcessorSetStreamFrameFormat(p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        auto c = processing.as<ID3D11VideoContext1>();
+        c->VideoProcessorSetStreamColorSpace1(p, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        c->VideoProcessorSetOutputColorSpace1(p, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        double scale = std::min(double(w) / source.Width, double(h) / source.Height);
+        int width = std::max(2, int(source.Width * scale + 0.5) & ~1);
+        int height = std::max(2, int(source.Height * scale + 0.5) & ~1);
+        int x = ((w - width) / 2) & ~1, y = ((h - height) / 2) & ~1;
+        RECT rect{x, y, x + width, y + height};
+        processing->VideoProcessorSetStreamDestRect(p, 0, TRUE, &rect);
+        D3D11_VIDEO_COLOR black{};
+        black.RGBA.A = 1;
+        processing->VideoProcessorSetOutputBackgroundColor(p, FALSE, &black);
+    }
+
+    void sample_preview(ID3D11Texture2D* bgra, int64_t now) noexcept {
+        if (!preview || desktop() || monitor_failed) return;
+        auto& m = monitor;
+        if (!m.pending && now < next_preview) return;
+        if (!preview(ctx, nullptr, 0)) {
+            m = {};
+            next_preview = now + second / 4;
+            return;
+        }
+        if (m.pending) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(context->Map(m.staging.get(), 0, D3D11_MAP_READ,
+                                       D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
+                preview(ctx, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
+                context->Unmap(m.staging.get(), 0);
+                m.pending = false;
+            }
+            return;
+        }
+        if (!bgra) return;
+        next_preview = now + second / 2;
+        try {
+            constexpr UINT width = 640, height = 360;
+            if (!m.processor) {
+                D3D11_VIDEO_PROCESSOR_CONTENT_DESC d{};
+                d.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+                d.InputFrameRate = d.OutputFrameRate = {2,1};
+                d.InputWidth = source.Width;
+                d.InputHeight = source.Height;
+                d.OutputWidth = width;
+                d.OutputHeight = height;
+                check_hresult(video->CreateVideoProcessorEnumerator(&d, m.formats.put()));
+                check_hresult(video->CreateVideoProcessor(m.formats.get(), 0, m.processor.put()));
+                auto p = m.processor.get();
+                processing->VideoProcessorSetStreamAutoProcessingMode(p, 0, FALSE);
+                processing->VideoProcessorSetStreamFrameFormat(p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                double scale = std::min(double(width)/source.Width, double(height)/source.Height);
+                LONG x = (width - LONG(source.Width*scale+0.5))/2;
+                LONG y = (height - LONG(source.Height*scale+0.5))/2;
+                RECT rect{x,y,LONG(width)-x,LONG(height)-y};
+                processing->VideoProcessorSetStreamDestRect(p,0,TRUE,&rect);
+                D3D11_VIDEO_COLOR black{};
+                black.RGBA.A = 1;
+                processing->VideoProcessorSetOutputBackgroundColor(p,FALSE,&black);
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width=width; desc.Height=height;
+                desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+                desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+                desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+                check_hresult(device->CreateTexture2D(&desc,nullptr,m.target.put()));
+                desc.BindFlags=0;
+                desc.Usage=D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                check_hresult(device->CreateTexture2D(&desc,nullptr,m.staging.put()));
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
+                out.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
+                check_hresult(video->CreateVideoProcessorOutputView(m.target.get(),m.formats.get(),&out,m.output.put()));
+            }
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+            in.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
+            com_ptr<ID3D11VideoProcessorInputView> iv;
+            check_hresult(video->CreateVideoProcessorInputView(bgra,m.formats.get(),&in,iv.put()));
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable=TRUE;
+            stream.pInputSurface=iv.get();
+            check_hresult(processing->VideoProcessorBlt(m.processor.get(),m.output.get(),0,1,&stream));
+            context->CopyResource(m.staging.get(),m.target.get());
+            m.pending=true;
+        } catch (...) {
+            monitor_failed=true;
+            m={};
+        }
+    }
+
+    void convert(ID3D11Texture2D* bgra, ID3D11Texture2D* nv12) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+        in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
+        out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        com_ptr<ID3D11VideoProcessorInputView> iv;
+        check_hresult(video->CreateVideoProcessorInputView(bgra, formats.get(), &in, iv.put()));
+        // WGC owns the BGRA surface only until frame.Close(). Cache exclusively
+        // the views on the bounded, application-owned NV12 output pool.
+        auto target = std::find_if(targets.begin(), targets.end(),
+                                   [&](const View& v) { return v.texture == nv12 || !v.texture; });
+        if (target == targets.end())
+            target = targets.begin();
+        if (target->texture != nv12) {
+            check_hresult(
+                video->CreateVideoProcessorOutputView(nv12, formats.get(), &out, target->view.put()));
+            target->texture = nv12;
+        }
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = iv.get();
+        check_hresult(processing->VideoProcessorBlt(processor.get(), target->view.get(), 0, 1, &stream));
+    }
+
+    bool option(GUID const& id, ULONG value, bool boolean = false) {
+        VARIANT v{};
+        v.vt = VARTYPE(boolean ? VT_BOOL : VT_UI4);
+        if (boolean)
+            v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+        else
+            v.ulVal = value;
+        return SUCCEEDED(codec->SetValue(&id, &v));
+    }
+
+    com_ptr<IMFMediaType> media(bool output) {
+        com_ptr<IMFMediaType> t;
+        check_hresult(MFCreateMediaType(t.put()));
+        check_hresult(t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+        check_hresult(t->SetGUID(MF_MT_SUBTYPE, output ? MFVideoFormat_H264 : MFVideoFormat_NV12));
+        check_hresult(MFSetAttributeSize(t.get(), MF_MT_FRAME_SIZE, w, h));
+        check_hresult(MFSetAttributeRatio(t.get(), MF_MT_FRAME_RATE, fps, 1));
+        check_hresult(MFSetAttributeRatio(t.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
+        check_hresult(t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
+        t->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        t->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        t->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        if (output) {
+            check_hresult(t->SetUINT32(MF_MT_AVG_BITRATE, bitrate));
+            check_hresult(t->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High));
+        }
+        return t;
+    }
+
+    void open_encoder() {
+        stage = "enumerating hardware H.264 encoders";
+        MFT_REGISTER_TYPE_INFO in{MFMediaType_Video, MFVideoFormat_NV12},
+            out{MFMediaType_Video, MFVideoFormat_H264};
+        IMFActivate** list = nullptr;
+        UINT32 n = 0;
+        com_ptr<IDXGIAdapter> adapter;
+        check_hresult(device.as<IDXGIDevice>()->GetAdapter(adapter.put()));
+        DXGI_ADAPTER_DESC desc{};
+        check_hresult(adapter->GetDesc(&desc));
+        com_ptr<IMFAttributes> filter;
+        check_hresult(MFCreateAttributes(filter.put(), 1));
+        check_hresult(filter->SetBlob(MFT_ENUM_ADAPTER_LUID,
+                                      reinterpret_cast<const UINT8*>(&desc.AdapterLuid),
+                                      sizeof(desc.AdapterLuid)));
+        // A hardware encoder must be on the same adapter as the video processor.
+        check_hresult(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,
+                               MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &in, &out, filter.get(),
+                               &list, &n));
+        for (UINT32 i = 0; i < n; ++i) {
+            if (!encoder && SUCCEEDED(list[i]->ActivateObject(IID_PPV_ARGS(encoder.put()))))
+                activation.copy_from(list[i]);
+            list[i]->Release();
+        }
+        CoTaskMemFree(list);
+        if (!encoder)
+            winrt::throw_hresult(MF_E_TOPO_CODEC_NOT_FOUND);
+        stage = "binding hardware encoder to D3D11";
+        com_ptr<IMFAttributes> attrs;
+        check_hresult(encoder->GetAttributes(attrs.put()));
+        check_hresult(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
+        events = encoder.as<IMFMediaEventGenerator>();
+        codec = encoder.as<ICodecAPI>();
+        UINT token;
+        check_hresult(MFCreateDXGIDeviceManager(&token, manager.put()));
+        check_hresult(manager->ResetDevice(device.get(), token));
+        check_hresult(encoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ULONG_PTR(manager.get())));
+        stage = "configuring video format";
+        bool vbr =
+            option(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+        if (vbr && !option(CODECAPI_AVEncCommonMaxBitRate, bitrate * 3 / 2))
+            option(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+        option(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        option(CODECAPI_AVLowLatencyMode, 1, true);
+        option(CODECAPI_AVEncMPVGOPSize, 2 * fps);
+        // NVIDIA may reject an explicit zero when low latency already
+        // disables reordering. Also verify the actual emitted timeline.
+        option(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        if (speed >= 0 && !option(CODECAPI_AVEncCommonQualityVsSpeed, speed))
+            status(ctx, "Driver declined speed setting, using its default");
+        auto input = media(false), output = media(true);
+        stage = "setting H264 output type";
+        check_hresult(encoder->SetOutputType(0, output.get(), 0));
+        stage = "setting NV12 input type";
+        check_hresult(encoder->SetInputType(0, input.get(), 0));
+        check_hresult(encoder->GetOutputStreamInfo(0, &info));
+        stage = "creating bounded NV12 surface pool";
+        check_hresult(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(allocator.put())));
+        check_hresult(allocator->SetDirectXManager(manager.get()));
+        com_ptr<IMFAttributes> props;
+        check_hresult(MFCreateAttributes(props.put(), 2));
+        check_hresult(props->SetUINT32(MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET));
+        check_hresult(props->SetUINT32(MF_SA_BUFFERS_PER_SAMPLE, 1));
+        check_hresult(allocator->InitializeSampleAllocatorEx(3, 8, props.get(), input.get()));
+        stage = "starting encoder";
+        check_hresult(encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
+        check_hresult(encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    }
+
+    // Hardware MFTs normally repeat parameter sets at every IDR. If they only
+    // appeared at startup, prepend the cached copies so any replay can decode.
+    void emit(const uint8_t* bytes, size_t n, int64_t pts, int64_t duration) {
+        bool idr = false, got_sps = false, got_pps = false;
+        auto start = [&](size_t pos) {
+            for (size_t i = pos + 2; i + 1 < n; ++i)
+                if (bytes[i] == 1 && !bytes[i - 1] && !bytes[i - 2])
+                    return i;
+            return n;
+        };
+        auto i = start(0);
+        if (i == n)
+            winrt::throw_hresult(MF_E_INVALIDMEDIATYPE);
+        while (i < n) {
+            uint8_t type = bytes[i + 1] & 31;
+            if (type == 1 || type == 5) {
+                idr = type == 5;
+                break;
+            }
+            size_t next = start(i + 1);
+            if (type == 7 || type == 8) {
+                size_t end = next == n ? n : next - 2;
+                if (next != n && end > i + 2 && !bytes[end - 1])
+                    --end;
+                auto& dest = type == 7 ? sps : pps;
+                dest.assign({0, 0, 0, 1});
+                dest.insert(dest.end(), bytes + i + 1, bytes + end);
+                (type == 7 ? got_sps : got_pps) = true;
+            }
+            i = next;
+        }
+        if (idr && (!got_sps || !got_pps)) {
+            if (sps.empty() || pps.empty())
+                winrt::throw_hresult(MF_E_INVALIDMEDIATYPE);
+            augmented.clear();
+            augmented.reserve(sps.size() + pps.size() + n);
+            for (auto* data : {&sps, &pps})
+                augmented.insert(augmented.end(), data->begin(), data->end());
+            augmented.insert(augmented.end(), bytes, bytes + n);
+            bytes = augmented.data();
+            n = augmented.size();
+        }
+        if (idr)
+            last_idr = origin + pts;
+        packet(ctx, bytes, n, origin + pts, duration, idr, w, h);
+    }
+
+    void output() {
+        MFT_OUTPUT_DATA_BUFFER sample{};
+        com_ptr<IMFSample> result;
+        if (!(info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
+            check_hresult(MFCreateSample(result.put()));
+            com_ptr<IMFMediaBuffer> storage;
+            check_hresult(MFCreateMemoryBuffer(info.cbSize, storage.put()));
+            check_hresult(result->AddBuffer(storage.get()));
+            sample.pSample = result.get();
+        }
+        DWORD flags = 0;
+        HRESULT hr = encoder->ProcessOutput(0, 1, &sample, &flags);
+        if (sample.pEvents)
+            sample.pEvents->Release();
+        if (!result)
+            result.attach(sample.pSample);
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
+            return;
+        check_hresult(hr);
+        if (!result)
+            return;
+        LONGLONG pts = 0, duration = 0;
+        check_hresult(result->GetSampleTime(&pts));
+        if (pts < 0 || pts <= last_output) {
+            stage = "validating non-reordered H.264 frames";
+            winrt::throw_hresult(MF_E_INVALID_TIMESTAMP);
+        }
+        last_output = pts;
+        if (FAILED(result->GetSampleDuration(&duration)) || duration <= 0)
+            duration = second / fps;
+        com_ptr<IMFMediaBuffer> data;
+        check_hresult(result->ConvertToContiguousBuffer(data.put()));
+        BYTE* bytes = nullptr;
+        DWORD len = 0;
+        check_hresult(data->Lock(&bytes, nullptr, &len));
+        try {
+            if (len)
+                emit(bytes, len, pts, duration);
+        } catch (...) {
+            data->Unlock();
+            throw;
+        }
+        data->Unlock();
+    }
+
+    void pump() {
+        stage = "reading hardware H.264 output";
+        while (true) {
+            com_ptr<IMFMediaEvent> event;
+            HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.put());
+            if (hr == MF_E_NO_EVENTS_AVAILABLE)
+                return;
+            check_hresult(hr);
+            check_hresult(event->GetStatus(&hr));
+            check_hresult(hr);
+            MediaEventType type{};
+            check_hresult(event->GetType(&type));
+            if (type == METransformNeedInput)
+                ++credits;
+            if (type == METransformHaveOutput)
+                output();
+            if (type == METransformDrainComplete)
+                drained = true;
+            if (type == MEError)
+                winrt::throw_hresult(E_FAIL);
+        }
+    }
+
+    static com_ptr<ID3D11Texture2D> texture(IMFSample* sample) {
+        com_ptr<IMFMediaBuffer> buffer;
+        check_hresult(sample->GetBufferByIndex(0, buffer.put()));
+        com_ptr<ID3D11Texture2D> target;
+        check_hresult(buffer.as<IMFDXGIBuffer>()->GetResource(IID_PPV_ARGS(target.put())));
+        return target;
+    }
+
+    void submit(int64_t now, bool minimized) {
+        stage = "obtaining capture frame";
+        Direct3D11CaptureFrame frame{nullptr};
+        com_ptr<ID3D11Texture2D> bgra;
+        if (window && !minimized) {
+            // Drop old frames on overload. No CPU readback or growing work queue.
+            frame = pool.TryGetNextFrame();
+            if (frame) {
+                auto newer = pool.TryGetNextFrame();
+                if (newer) {
+                    frame.Close();
+                    frame = std::move(newer);
+                }
+                // WGC and WASAPI both use the system performance counter. Ignore
+                // stale queued frames after restoring a minimized window.
+                const int64_t stamp = frame.SystemRelativeTime().count();
+                if (stamp > last && stamp >= now - second / 10 && stamp <= now)
+                    now = stamp;
+                auto size = frame.ContentSize();
+                if (size.Width < 2 || size.Height < 2) {
+                    frame.Close();
+                    return;
+                }
+                if (size.Width != source.Width || size.Height != source.Height) {
+                    frame.Close();
+                    source = size;
+                    pool.Recreate(wrapped, Pixel::B8G8R8A8UIntNormalized, 2, source);
+                    configure_processor();
+                    return;
+                }
+                check_hresult(frame.Surface().as<SurfaceAccess>()->GetInterface(IID_PPV_ARGS(bgra.put())));
+            }
+        } else if (!window) {
+            bgra = test_image;
+            float t = float(now % second) / second;
+            float color[4] = {t, 0.2f, 1.f - t, 1.f};
+            context->ClearRenderTargetView(test_target.get(), color);
+        }
+        sample_preview(bgra.get(), now);
+        // Keep audio and video on the same timeline, using only two refreshes
+        // per second if the game stops producing new images.
+        if (!bgra && (!previous || now - last < second / 2))
+            return;
+        stage = "obtaining NV12 sample";
+        com_ptr<IMFSample> sample;
+        HRESULT hr = allocator->AllocateSample(sample.put());
+        if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) {
+            if (frame)
+                frame.Close();
+            return;
+        }
+        check_hresult(hr);
+        auto dst = texture(sample.get());
+        if (bgra) {
+            stage = "converting game texture to NV12";
+            convert(bgra.get(), dst.get());
+            if (frame)
+                frame.Close();
+        } else
+            context->CopyResource(dst.get(), texture(previous.get()).get());
+        if (!origin)
+            origin = now;
+        // The hardware's regular two-second GOP usually suffices. Give its IDR
+        // a few frames to arrive before asking for another (e.g. at low cadence).
+        const auto refresh = 2 * second + 3 * second / fps;
+        if ((bgra && force_next_image) || now - std::max(last_idr, last_request) >= refresh) {
+            option(CODECAPI_AVEncVideoForceKeyFrame, 1);
+            last_request = now;
+            if (bgra)
+                force_next_image = false;
+        }
+        stage = "submitting NV12 frame";
+        check_hresult(sample->SetSampleTime(now - origin));
+        check_hresult(sample->SetSampleDuration(second / fps));
+        check_hresult(encoder->ProcessInput(0, sample.get(), 0));
+        previous = sample;
+        last = now;
+        --credits;
+    }
+
+    void run() {
+        open_source();
+        open_encoder();
+        stage = "starting game capture";
+        if (capture)
+            capture.StartCapture();
+        winrt::handle timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                   TIMER_ALL_ACCESS));
+        if (!timer)
+            timer.attach(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+        if (!timer)
+            winrt::throw_last_error();
+        status(ctx, desktop() ? "Capturing primary display with hardware H.264"
+                              : window ? "Capturing window with hardware H.264" : "Synthetic hardware H.264 test");
+        int64_t next = clock100(), waiting = next, visible_since = next;
+        bool paused = false;
+        while (!stop(ctx)) {
+            if (closed())
+                break;
+            auto now = clock100();
+            bool minimized = window && !desktop() && (IsIconic(window) || !IsWindowVisible(window));
+            if (paused != minimized) {
+                status(ctx, minimized ? "Game hidden, holding last frame" : "Game visible, resuming capture");
+                paused = minimized;
+                if (!paused) {
+                    force_next_image = true;
+                    visible_since = now;
+                }
+            }
+            pump();
+            if (credits) {
+                try {
+                    submit(now, paused);
+                } catch (winrt::hresult_error const&) {
+                    if (closed())
+                        break;
+                    throw;
+                }
+                if ((!last && !paused && now - visible_since > 5 * second) ||
+                    (last && now - last > 5 * second)) {
+                    stage =
+                        last ? "waiting for a free capture surface" : "waiting for the first window frame";
+                    winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+                }
+                waiting = now;
+            } else if (now - waiting > second * 5) {
+                stage = "waiting for hardware encoder input request";
+                winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+            }
+            int64_t step = paused ? second / 10 : second / fps;
+            next += step;
+            auto after = clock100();
+            if (after >= next)
+                next += ((after - next) / step + 1) * step;
+            LARGE_INTEGER due;
+            due.QuadPart = after - next;
+            if (!SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE))
+                winrt::throw_last_error();
+            if (WaitForSingleObject(timer.get(), INFINITE) == WAIT_FAILED)
+                winrt::throw_last_error();
+        }
+        if (last) {
+            check_hresult(encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
+            check_hresult(encoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
+            auto limit = clock100() + second;
+            while (!drained && clock100() < limit) {
+                pump();
+                if (!drained)
+                    Sleep(1);
+            }
+        }
+    }
+};
+
+struct Runtime {
+    Runtime() {
+        winrt::init_apartment();
+        auto hr = MFStartup(MF_VERSION);
+        if (FAILED(hr)) {
+            winrt::uninit_apartment();
+            winrt::throw_hresult(hr);
+        }
+    }
+    ~Runtime() {
+        MFShutdown();
+        winrt::uninit_apartment();
+    }
+};
+} // namespace
+
+extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, int height, void* ctx, int (*stop)(void*),
+                          Packet packet, Status status, Preview preview) noexcept {
+    if (!stop || !packet || !status || fps < 1 || fps > 240 || kbps < 100 || kbps > 500000 ||
+        quality_speed < -1 || quality_speed > 100 || height < 0 || height > 4320 || (height & 1))
+        return E_INVALIDARG;
+    const char* stage = "starting Media Foundation";
+    try {
+        Runtime runtime;
+        Session s{reinterpret_cast<HWND>(hwnd), fps, kbps * 1000, quality_speed, height, ctx, stop, packet, status, preview};
+        try {
+            s.run();
+        } catch (...) {
+            stage = s.stage;
+            throw;
+        }
+        return 0;
+    } catch (...) {
+        auto hr = winrt::to_hresult();
+        char error[192];
+        std::snprintf(error, sizeof(error), "Video error while %s (0x%08X)", stage, unsigned(hr));
+        status(ctx, error);
+        return hr;
+    }
+}

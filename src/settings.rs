@@ -1,0 +1,388 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::{env, fs, io};
+
+fn local() -> PathBuf {
+    PathBuf::from(env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
+}
+pub fn root() -> PathBuf {
+    local().join("synxclip")
+}
+fn library_path(videos: PathBuf) -> PathBuf {
+    // Existing libraries stay in place, including the Originals subfolder.
+    let old = videos.join("ClipRune");
+    if old.is_dir() {
+        old
+    } else {
+        videos.join("synxclip")
+    }
+}
+pub fn clips() -> PathBuf {
+    library_path(PathBuf::from(env::var_os("USERPROFILE").expect("USERPROFILE")).join("Videos"))
+}
+
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Close {
+    Taskbar,
+    #[default]
+    Tray,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Shortcut {
+    pub mods: u32,
+    pub vk: u32,
+}
+impl Shortcut {
+    pub fn valid(self) -> bool {
+        self.mods <= 7
+            && ((112..=135).contains(&self.vk)
+                || (self.mods & 3 != 0
+                    && ((48..=57).contains(&self.vk) || (65..=90).contains(&self.vk))))
+    }
+    pub fn label(self) -> String {
+        let mut keys = String::new();
+        for (flag, name) in [(2, "Ctrl "), (4, "Shift "), (1, "Alt ")] {
+            if self.mods & flag != 0 {
+                keys.push_str(name);
+            }
+        }
+        if self.vk >= 112 {
+            keys.push_str(&format!("F{}", self.vk - 111))
+        } else {
+            keys.push(char::from_u32(self.vk).unwrap_or('?'))
+        }
+        keys
+    }
+}
+fn shortcuts() -> [Shortcut; 2] {
+    [Shortcut { mods: 1, vk: 121 }, Shortcut { mods: 1, vk: 120 }]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Settings {
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub desktop: bool,
+    pub game: PathBuf,
+    #[serde(default)]
+    pub other_games: Vec<PathBuf>,
+    #[serde(default)]
+    pub disabled_games: Vec<PathBuf>,
+    pub seconds: u32,
+    pub fps: i32,
+    pub kbps: i32,
+    pub speed: i32,
+    pub audio: i32,
+    pub startup_tray: bool,
+    pub auto: bool,
+    #[serde(default)]
+    pub gains: [i32; 2],
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+    #[serde(default)]
+    pub close: Close,
+    #[serde(default)]
+    pub sound: bool,
+    #[serde(default)]
+    pub notify: bool,
+    #[serde(default)]
+    pub recycle: bool,
+    #[serde(default)]
+    pub on_launch: bool,
+    #[serde(default = "shortcuts")]
+    pub keys: [Shortcut; 2],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            desktop: false,
+            height: 0,
+            game: PathBuf::new(),
+            other_games: vec![],
+            disabled_games: vec![],
+            seconds: 30,
+            fps: 60,
+            kbps: 7465,
+            speed: -1,
+            audio: 1,
+            startup_tray: false,
+            auto: false,
+            gains: [0; 2],
+            folder: None,
+            close: Close::Tray,
+            sound: false,
+            notify: false,
+            recycle: false,
+            on_launch: false,
+            keys: shortcuts(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn directory(&self) -> PathBuf {
+        self.folder.clone().unwrap_or_else(clips)
+    }
+    pub fn expected_bytes(&self) -> usize {
+        (self.kbps as usize + if self.audio != 0 { 160 } else { 0 }) * 125 * self.seconds as usize
+    }
+    pub fn compatible(&self, other: &Self) -> bool {
+        (
+            self.fps,
+            self.audio,
+            self.kbps,
+            self.speed,
+            self.height,
+            self.desktop,
+        ) == (
+            other.fps,
+            other.audio,
+            other.kbps,
+            other.speed,
+            other.height,
+            other.desktop,
+        )
+    }
+    pub fn load() -> Self {
+        // The previous recorder profile is read-only. All subsequent changes go
+        // to the new profile. Never fall back on a parse or permissions error.
+        let profile = root().join("settings.json");
+        let bytes = fs::read(&profile).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                fs::read(local().join("ClipRune/settings.json"))
+            } else {
+                Err(e)
+            }
+        });
+        if let Ok(bytes) = bytes {
+            if let Ok(s) = serde_json::from_slice::<Self>(&bytes)
+                && s.valid()
+            {
+                return s;
+            }
+            return Self::default();
+        }
+        let mut s = Self::default();
+        // Only suggest a previously selected game. Never import consent to record.
+        let old = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Clip/settings.json");
+        if let Ok(bytes) = fs::read(old)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(game) = v["games"]["seen"]
+                .as_array()
+                .and_then(|list| list.iter().find(|g| g["record"] == true))
+            && let Some(path) = game["exe_path"].as_str()
+        {
+            s.game = PathBuf::from(path);
+        }
+        s
+    }
+    fn valid(&self) -> bool {
+        (5..=300).contains(&self.seconds)
+            && self
+                .other_games
+                .iter()
+                .chain(&self.disabled_games)
+                .all(|p| p.is_absolute())
+            && (1..=240).contains(&self.fps)
+            && (100..=500000).contains(&self.kbps)
+            && [-1, 0, 25, 33].contains(&self.speed)
+            && (0..=3).contains(&self.audio)
+            && (self.height == 0
+                || ((144..=4320).contains(&self.height) && self.height.is_multiple_of(2)))
+            && self.gains.iter().all(|v| (-60..=6).contains(v))
+            && self.folder.as_ref().is_none_or(|f| f.is_absolute())
+            && self.keys.iter().all(|k| k.valid())
+            && self.keys[0] != self.keys[1]
+            && (!(self.auto || self.on_launch) || (self.game.is_absolute() && !self.desktop))
+    }
+    pub fn save(&self) -> io::Result<()> {
+        if !self.valid() {
+            return Err(io::Error::other("Select a game first"));
+        }
+        fs::create_dir_all(root())?;
+        let tmp = root().join(format!("settings-{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(tmp, root().join("settings.json"))
+    }
+    pub fn cap(&self) -> usize {
+        // Allow peak VBR bursts and an extra keyframe interval, with a hard ceiling.
+        ((self.kbps as usize + 160) * 125 * (self.seconds as usize + 3) * 3 / 2)
+            .clamp(16 << 20, 384 << 20)
+    }
+    pub fn enabled_games(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.game)
+            .chain(&self.other_games)
+            .filter(|p| p.is_absolute())
+    }
+    pub fn games(&self) -> impl Iterator<Item = &PathBuf> {
+        self.enabled_games().chain(&self.disabled_games)
+    }
+    pub fn set_game(&mut self, path: PathBuf, enabled: bool) {
+        if !path.is_absolute() {
+            return;
+        }
+        self.disabled_games.retain(|p| p != &path);
+        self.other_games.retain(|p| p != &path);
+        if enabled {
+            if self.game.as_os_str().is_empty() {
+                self.game = path;
+            } else if self.game != path {
+                self.other_games.push(path);
+            }
+        } else {
+            if self.game == path {
+                self.game = if self.other_games.is_empty() {
+                    PathBuf::new()
+                } else {
+                    self.other_games.remove(0)
+                };
+            }
+            self.disabled_games.push(path);
+            if self.game.as_os_str().is_empty() {
+                self.auto = false;
+                self.on_launch = false;
+            }
+        }
+    }
+    pub fn name(&self) -> String {
+        if self.desktop {
+            return "Desktop".into();
+        }
+        Self::game_name(&self.game)
+    }
+    pub fn game_name(game: &std::path::Path) -> String {
+        let name = game.file_stem().unwrap_or_default().to_string_lossy();
+        if name.eq_ignore_ascii_case("FortniteClient-Win64-Shipping") {
+            return "Fortnite".into();
+        }
+        let name: String = name
+            .chars()
+            .filter(|ch| ch.is_alphanumeric() || " _-".contains(*ch))
+            .take(40)
+            .collect();
+        if name.trim().is_empty() {
+            "Game".into()
+        } else {
+            name
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rebrand_preserves_existing_library() {
+        let dir = env::temp_dir().join(format!("synxclip-library-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(library_path(dir.clone()), dir.join("synxclip"));
+        let previous = dir.join("ClipRune");
+        fs::create_dir(&previous).unwrap();
+        assert_eq!(library_path(dir.clone()), previous);
+        fs::remove_dir(previous).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn game_rules_round_trip_without_enabling_disabled_games() {
+        let mut s = Settings::default();
+        let a = PathBuf::from(r"C:\games\one.exe");
+        let b = PathBuf::from(r"C:\games\two.exe");
+        s.set_game(a.clone(), true);
+        s.set_game(b.clone(), true);
+        s.auto = true;
+        s.set_game(a.clone(), false);
+        assert_eq!(s.enabled_games().collect::<Vec<_>>(), [&b]);
+        assert!(s.auto);
+        s.set_game(b.clone(), false);
+        assert!(!s.auto && s.enabled_games().next().is_none());
+        s.set_game(a.clone(), true);
+        assert_eq!(s.games().collect::<Vec<_>>(), [&a, &b]);
+        assert_eq!(
+            s,
+            serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap()
+        );
+    }
+    #[test]
+    fn previous_profile_keeps_custom_values() {
+        let old = r#"{"height":0,"desktop":false,"game":"","seconds":30,"fps":60,"kbps":12000,"speed":33,"audio":1,"startup_tray":false,"auto":false}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert!(s.valid());
+        assert_eq!(
+            s,
+            Settings {
+                kbps: 12000,
+                speed: 33,
+                ..Default::default()
+            }
+        );
+    }
+    #[test]
+    fn extended_settings_roundtrip() {
+        let mut s = Settings {
+            seconds: 300,
+            gains: [-60, 6],
+            fps: 240,
+            height: 888,
+            kbps: 37325,
+            ..Default::default()
+        };
+        assert!(s.valid());
+        assert_eq!(s.cap(), 384 << 20);
+        assert!(s.expected_bytes() > s.cap());
+        assert_eq!(
+            s,
+            serde_json::from_slice::<Settings>(&serde_json::to_vec(&s).unwrap()).unwrap()
+        );
+        s.gains[0] = 7;
+        assert!(!s.valid());
+        s.gains[0] = 0;
+        s.keys[0] = s.keys[1];
+        assert!(!s.valid());
+    }
+    #[test]
+    fn corrupt_values_never_arm() {
+        for s in [
+            Settings {
+                on_launch: true,
+                desktop: true,
+                ..Default::default()
+            },
+            Settings {
+                auto: true,
+                ..Default::default()
+            },
+            Settings {
+                seconds: u32::MAX,
+                ..Default::default()
+            },
+            Settings {
+                audio: 7,
+                ..Default::default()
+            },
+        ] {
+            assert!(!s.valid())
+        }
+    }
+    #[test]
+    fn cap_covers_target_average() {
+        for seconds in [15, 30, 60, 120] {
+            for kbps in [7465, 12000, 16000, 22395] {
+                let s = Settings {
+                    seconds,
+                    kbps,
+                    ..Default::default()
+                };
+                assert!(
+                    s.cap() >= (seconds as usize) * (kbps as usize + 160) * 125
+                        && s.cap() <= 384 << 20
+                );
+            }
+        }
+    }
+}

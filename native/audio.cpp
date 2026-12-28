@@ -1,0 +1,332 @@
+// Shared-mode WASAPI -> timestamped stereo mix -> raw AAC-LC access units.
+// The capture thread owns every COM object and never holds a WASAPI buffer
+// during encoding or a callback. No audio device is opened for test input.
+#define NOMINMAX
+#include <windows.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <wmcodecdsp.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+using Stop = int (*)(void*);
+using Packet = void (*)(void*, const uint8_t*, size_t, int64_t, int64_t);
+using Status = void (*)(void*, const char*);
+constexpr int64_t rate = 48000, second = 10000000;
+constexpr int block = 1024;
+constexpr int64_t delay = 3 * block;
+constexpr int64_t ticks(int64_t frames) {
+    return frames / rate * second + frames % rate * second / rate;
+}
+
+int64_t now() {
+    static const int64_t frequency = [] {
+        LARGE_INTEGER hz{};
+        QueryPerformanceFrequency(&hz);
+        return hz.QuadPart;
+    }();
+    LARGE_INTEGER n;
+    QueryPerformanceCounter(&n);
+    return n.QuadPart / frequency * second + n.QuadPart % frequency * second / frequency;
+}
+
+void check(HRESULT hr) { if (FAILED(hr)) throw hr; }
+
+struct Runtime {
+    bool com = false, media = false;
+    void start() {
+        check(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        com = true;
+        check(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+        media = true;
+    }
+    ~Runtime() {
+        if (media) MFShutdown();
+        if (com) CoUninitialize();
+    }
+};
+
+struct Stereo { int16_t l, r; };
+static_assert(sizeof(Stereo) == 4);
+using Pcm = std::array<Stereo, block>;
+
+struct Input {
+    // Power-of-two bounded queue. Unwritten times are silence. Slots are
+    // cleared as they are consumed so engine pauses require no allocations.
+    static constexpr int64_t capacity = 32768;
+    std::array<Stereo, capacity> samples{};
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    int64_t next = -1;
+
+    void open(bool microphone) {
+        ComPtr<IMMDeviceEnumerator> devices;
+        check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                               IID_PPV_ARGS(&devices)));
+        ComPtr<IMMDevice> device;
+        check(devices->GetDefaultAudioEndpoint(microphone ? eCapture : eRender,
+                                               eConsole, &device));
+        check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                               reinterpret_cast<void**>(client.GetAddressOf())));
+        WAVEFORMATEX format{ WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+        const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+            (microphone ? 0u : AUDCLNT_STREAMFLAGS_LOOPBACK);
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, second / 5,
+                                 0, &format, nullptr));
+        check(client->GetService(IID_PPV_ARGS(&capture)));
+    }
+    ~Input() { if (client) client->Stop(); }
+
+    void put(const BYTE* data, UINT32 count, DWORD flags, int64_t at, int64_t cursor) {
+        // Packet timestamps from independent clocks can jitter. Keep contiguous
+        // packets together below 1 ms. Gradual drift is corrected a single
+        // interpolated frame at a time, never by inserting a block of silence.
+        if ((flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && next >= cursor)
+            at = next;
+        const int64_t error = at - next;
+        int64_t length = count;
+        if (next >= 0 && !(flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) &&
+            std::abs(error) < rate / 100) {
+            at = next;
+            if (count > 2 && std::abs(error) > rate / 1000)
+                length += error > 0 ? 1 : -1;
+        }
+        next = at + length;
+        const int64_t end = std::min(next, cursor + capacity);
+        for (int64_t t = std::max(cursor, at); t < end; ++t) {
+            auto& dst = samples[t % capacity];
+            if (flags & AUDCLNT_BUFFERFLAGS_SILENT) dst = {};
+            else if (length == count)
+                std::memcpy(&dst, data + (t - at) * sizeof(Stereo), sizeof(Stereo));
+            else {
+                const int64_t scaled = (t - at) * (count - 1);
+                const int64_t i = scaled / (length - 1);
+                const double w = double(scaled % (length - 1)) / double(length - 1);
+                Stereo a, b;
+                std::memcpy(&a, data + i * sizeof(Stereo), sizeof(Stereo));
+                std::memcpy(&b, data + std::min<int64_t>(i + 1, count - 1) * sizeof(Stereo),
+                            sizeof(Stereo));
+                dst = {static_cast<int16_t>(a.l + w * (b.l - a.l)),
+                       static_cast<int16_t>(a.r + w * (b.r - a.r))};
+            }
+        }
+    }
+
+    void read(int64_t origin, int64_t cursor) {
+        for (;;) {
+            BYTE* data = nullptr;
+            DWORD flags = 0;
+            UINT32 count = 0;
+            UINT64 qpc = 0;
+            HRESULT hr = capture->GetBuffer(&data, &count, &flags, nullptr, &qpc);
+            if (hr == AUDCLNT_S_BUFFER_EMPTY) return;
+            check(hr);
+            // WASAPI supplies the first frame's QPC already scaled to 100ns.
+            const int64_t time = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
+                ? now() - ticks(count) : static_cast<int64_t>(qpc);
+            put(data, count, flags, (time - origin) * rate / second, cursor);
+            check(capture->ReleaseBuffer(count));
+        }
+    }
+
+    Stereo take(int64_t frame) {
+        auto& value = samples[frame % capacity];
+        Stereo result = value;
+        value = {};
+        return result;
+    }
+};
+
+struct Sample {
+    ComPtr<IMFSample> sample;
+    ComPtr<IMFMediaBuffer> buffer;
+    void init(DWORD size, DWORD alignment) {
+        check(MFCreateSample(&sample));
+        check(MFCreateAlignedMemoryBuffer(size, alignment, &buffer));
+        check(sample->AddBuffer(buffer.Get()));
+    }
+};
+
+ComPtr<IMFMediaType> format(bool compressed) {
+    ComPtr<IMFMediaType> type;
+    check(MFCreateMediaType(&type));
+    check(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio));
+    check(type->SetGUID(MF_MT_SUBTYPE, compressed ? MFAudioFormat_AAC : MFAudioFormat_PCM));
+    check(type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2));
+    check(type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16));
+    check(type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000));
+    check(type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, compressed ? 20000 : 192000));
+    if (compressed) check(type->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0));
+    else check(type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, sizeof(Stereo)));
+    return type;
+}
+
+class Encoder {
+    ComPtr<IMFTransform> mft;
+    Sample output;
+    MFT_INPUT_STREAM_INFO input_info{};
+    Sample reusable;
+    void* ctx;
+    Packet packet;
+    int64_t frame = 0;
+
+    void receive() {
+        for (;;) {
+            MFT_OUTPUT_DATA_BUFFER out{};
+            out.pSample = output.sample.Get();
+            if (output.buffer) check(output.buffer->SetCurrentLength(0));
+            DWORD flags = 0;
+            HRESULT hr = mft->ProcessOutput(0, 1, &out, &flags);
+            if (out.pEvents) out.pEvents->Release();
+            ComPtr<IMFSample> owned;
+            if (!output.sample) owned.Attach(out.pSample);
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+            check(hr);
+            if (!out.pSample) throw E_UNEXPECTED;
+            ComPtr<IMFMediaBuffer> bytes;
+            check(out.pSample->ConvertToContiguousBuffer(&bytes));
+            LONGLONG pts;
+            check(out.pSample->GetSampleTime(&pts));
+            BYTE* p;
+            DWORD n;
+            check(bytes->Lock(&p, nullptr, &n));
+            if (n) {
+                packet(ctx, p, n, pts, ticks(frame + block) - ticks(frame));
+                frame += block;
+            }
+            check(bytes->Unlock());
+        }
+    }
+
+public:
+    Encoder(void* context, Packet send) : ctx(context), packet(send) {
+        check(CoCreateInstance(__uuidof(AACMFTEncoder), nullptr, CLSCTX_INPROC_SERVER,
+                               IID_PPV_ARGS(&mft)));
+        check(mft->SetInputType(0, format(false).Get(), 0));
+        check(mft->SetOutputType(0, format(true).Get(), 0));
+        check(mft->GetInputStreamInfo(0, &input_info));
+        if (input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF)
+            reusable.init(sizeof(Pcm), input_info.cbAlignment);
+        MFT_OUTPUT_STREAM_INFO info{};
+        check(mft->GetOutputStreamInfo(0, &info));
+        if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES))
+            output.init(std::max(info.cbSize, DWORD(4096)), info.cbAlignment);
+        check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
+        check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    }
+
+    void encode(const Pcm& pcm, int64_t origin, int64_t pos) {
+        Sample fresh;
+        Sample& data = reusable.sample ? reusable : fresh;
+        if (!data.sample) data.init(sizeof(Pcm), input_info.cbAlignment);
+        BYTE* dest;
+        check(data.buffer->Lock(&dest, nullptr, nullptr));
+        std::memcpy(dest, pcm.data(), sizeof(Pcm));
+        check(data.buffer->Unlock());
+        check(data.buffer->SetCurrentLength(sizeof(Pcm)));
+        check(data.sample->SetSampleTime(origin + ticks(pos)));
+        check(data.sample->SetSampleDuration(ticks(pos + block) - ticks(pos)));
+        check(mft->ProcessInput(0, data.sample.Get(), 0));
+        receive();
+    }
+
+    void finish() {
+        check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
+        check(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
+        receive();
+        check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0));
+    }
+};
+
+int16_t mix(int16_t a, int16_t b, uint64_t levels) {
+    const auto sum = int64_t(a) * uint32_t(levels) + int64_t(b) * uint32_t(levels >> 32);
+    return static_cast<int16_t>(std::clamp<int64_t>(sum / 65536, -32768, 32767));
+}
+} // namespace
+
+extern "C" int clip_audio(int source, uint64_t (*gains)(void*), void* ctx, Stop stop, Packet packet, Status status) {
+    if (!gains || !stop || !packet || (source != -1 && (source < 1 || source > 3))) return E_INVALIDARG;
+    const char* stage = "initialization";
+    try {
+        Runtime runtime;
+        runtime.start();
+        stage = "AAC encoder";
+        Encoder encoder(ctx, packet);
+        std::unique_ptr<Input> system, mic;
+        if (source > 0 && (source & 1)) {
+            stage = "system audio";
+            system = std::make_unique<Input>();
+            system->open(false);
+        }
+        if (source > 0 && (source & 2)) {
+            stage = "microphone";
+            mic = std::make_unique<Input>();
+            mic->open(true);
+        }
+        stage = "audio start";
+        const int64_t origin = now();
+        if (system) check(system->client->Start());
+        if (mic) check(mic->client->Start());
+        int64_t pos = 0;
+        for (;;) {
+            const bool done = stop(ctx) != 0;
+            const int64_t time = now();
+            const int64_t wait = origin + ticks(pos + block + delay) - time;
+            if (!done && wait > 0) {
+                Sleep(static_cast<DWORD>(std::min<int64_t>(25, (wait + 9999) / 10000)));
+                continue;
+            }
+            stage = "audio capture";
+            const int64_t until = (time - origin) * rate / second - (done ? 0 : delay);
+            // Avoid an unbounded burst of silent frames after suspend/resume.
+            if (until - pos >= Input::capacity) {
+                pos = (until / block - 1) * block;
+                if (system) system->samples.fill({});
+                if (mic) mic->samples.fill({});
+            }
+            if (system) system->read(origin, pos);
+            if (mic) mic->read(origin, pos);
+            stage = "AAC encoding";
+            for (; pos + block <= until; pos += block) {
+                Pcm pcm;
+                const auto levels = gains(ctx);
+                for (int i = 0; i < block; ++i) {
+                    if (source == -1) {
+                        const auto test = static_cast<int16_t>(8000 * std::sin((pos + i) * 0.1));
+                        pcm[i] = {test, test};
+                    } else {
+                        const auto a = system ? system->take(pos + i) : Stereo{};
+                        const auto b = mic ? mic->take(pos + i) : Stereo{};
+                        pcm[i] = {mix(a.l, b.l, levels), mix(a.r, b.r, levels)};
+                    }
+                }
+                encoder.encode(pcm, origin, pos);
+            }
+            if (done) break;
+        }
+        encoder.finish();
+        return 0;
+    } catch (HRESULT hr) {
+        char reason[128];
+        std::snprintf(reason, sizeof(reason), "Audio failed during %s (0x%08lX)", stage,
+                      static_cast<unsigned long>(hr));
+        if (status) status(ctx, reason);
+        return hr;
+    } catch (...) {
+        if (status) status(ctx, "Audio failed unexpectedly");
+        return E_FAIL;
+    }
+}

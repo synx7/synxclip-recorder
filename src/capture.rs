@@ -1,0 +1,321 @@
+use crate::{
+    replay::{Replay, Snapshot},
+    settings::Settings,
+};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+type Stop = extern "C" fn(*mut c_void) -> i32;
+type Status = extern "C" fn(*mut c_void, *const c_char);
+unsafe extern "C" {
+    fn clip_video(
+        hwnd: usize,
+        fps: i32,
+        kbps: i32,
+        speed: i32,
+        height: i32,
+        ctx: *mut c_void,
+        stop: Stop,
+        packet: extern "C" fn(*mut c_void, *const u8, usize, i64, i64, i32, i32, i32),
+        status: Status,
+        preview: extern "C" fn(*mut c_void, *const u8, u32) -> i32,
+    ) -> i32;
+    fn clip_audio(
+        source: i32,
+        gains: extern "C" fn(*mut c_void) -> u64,
+        ctx: *mut c_void,
+        stop: Stop,
+        packet: extern "C" fn(*mut c_void, *const u8, usize, i64, i64),
+        status: Status,
+    ) -> i32;
+}
+struct Context {
+    stop: AtomicBool,
+    replay: Mutex<Replay>,
+    note: Mutex<String>,
+    frames: AtomicU64,
+    audio: AtomicU64,
+    gains: AtomicU64,
+    preview_enabled: AtomicBool,
+    preview: Mutex<Option<Vec<u8>>>,
+}
+// Each native invocation owns an Arc for the entire blocking call. No callback outlives that call.
+extern "C" fn stopping(ctx: *mut c_void) -> i32 {
+    let c = unsafe { &*ctx.cast::<Context>() };
+    c.stop.load(Ordering::Acquire) as i32
+}
+extern "C" fn status(ctx: *mut c_void, msg: *const c_char) {
+    let c = unsafe { &*ctx.cast::<Context>() };
+    let msg = unsafe { CStr::from_ptr(msg) }
+        .to_string_lossy()
+        .into_owned();
+    eprintln!("{msg}");
+    *c.note.lock().unwrap() = msg;
+}
+// A null pointer queries demand. Copy only the small mapped surface, never
+// the game frame. One slot bounds memory even when the UI is slow.
+extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
+    let c = unsafe { &*ctx.cast::<Context>() };
+    if !c.preview_enabled.load(Ordering::Relaxed) {
+        return 0;
+    }
+    if !ptr.is_null()
+        && pitch >= 640 * 4
+        && let Ok(mut slot) = c.preview.try_lock()
+        && slot.is_none()
+    {
+        let mut bytes = Vec::with_capacity(640 * 360 * 4);
+        for y in 0..360 {
+            // SAFETY: held by the native Map/Unmap pair for the callback.
+            bytes.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(ptr.add(y * pitch as usize), 640 * 4)
+            });
+        }
+        *slot = Some(bytes);
+    }
+    1
+}
+extern "C" fn video(
+    ctx: *mut c_void,
+    data: *const u8,
+    len: usize,
+    pts: i64,
+    dur: i64,
+    key: i32,
+    w: i32,
+    h: i32,
+) {
+    let c = unsafe { &*ctx.cast::<Context>() };
+    if data.is_null() || len == 0 {
+        return;
+    }
+    c.replay.lock().unwrap().video(
+        unsafe { std::slice::from_raw_parts(data, len) },
+        pts,
+        dur,
+        key != 0,
+        w as u32,
+        h as u32,
+    );
+    c.frames.fetch_add(1, Ordering::Relaxed);
+}
+extern "C" fn audio(ctx: *mut c_void, data: *const u8, len: usize, pts: i64, dur: i64) {
+    let c = unsafe { &*ctx.cast::<Context>() };
+    if data.is_null() || len == 0 {
+        return;
+    }
+    c.replay
+        .lock()
+        .unwrap()
+        .audio(unsafe { std::slice::from_raw_parts(data, len) }, pts, dur);
+    c.audio.fetch_add(1, Ordering::Relaxed);
+}
+// Both gains are read together once per AAC block. Unity is exactly 65536.
+fn levels(db: [i32; 2]) -> u64 {
+    let [a, b] = db.map(|d| {
+        if d <= -60 {
+            0
+        } else {
+            (65536. * 10_f64.powf(d as f64 / 20.)).round() as u64
+        }
+    });
+    a | (b << 32)
+}
+extern "C" fn gains(ctx: *mut c_void) -> u64 {
+    unsafe { &*ctx.cast::<Context>() }
+        .gains
+        .load(Ordering::Relaxed)
+}
+pub struct Session {
+    ctx: Arc<Context>,
+    pub hwnd: usize,
+    threads: Vec<JoinHandle<i32>>,
+}
+impl Session {
+    pub fn start(hwnd: usize, s: &Settings) -> Self {
+        let ctx = Arc::new(Context {
+            stop: AtomicBool::new(false),
+            replay: Mutex::new(Replay::new(s.seconds, s.cap())),
+            note: Mutex::new(String::new()),
+            frames: AtomicU64::new(0),
+            audio: AtomicU64::new(0),
+            gains: AtomicU64::new(levels(s.gains)),
+            preview_enabled: AtomicBool::new(false),
+            preview: Mutex::new(None),
+        });
+        let mut threads = Vec::new();
+        let c = ctx.clone();
+        let (fps, kbps, speed, source) =
+            (s.fps, s.kbps, s.speed, if hwnd == 0 { -1 } else { s.audio });
+        let height = s.height as i32;
+        // A sentinel is never sufficient on its own to authorize screen recording.
+        if hwnd == usize::MAX && (!s.desktop || s.auto) {
+            *ctx.note.lock().unwrap() = "Start full desktop capture manually.".into();
+            ctx.stop.store(true, Ordering::Release);
+            return Self { ctx, hwnd, threads };
+        }
+        threads.push(thread::spawn(move || {
+            let code = unsafe {
+                clip_video(
+                    hwnd,
+                    fps,
+                    kbps,
+                    speed,
+                    height,
+                    Arc::as_ptr(&c).cast_mut().cast(),
+                    stopping,
+                    video,
+                    status,
+                    preview,
+                )
+            };
+            c.stop.store(true, Ordering::Release);
+            code
+        }));
+        if source != 0 {
+            let c = ctx.clone();
+            threads.push(thread::spawn(move || {
+                let code = unsafe {
+                    clip_audio(
+                        source,
+                        gains,
+                        Arc::as_ptr(&c).cast_mut().cast(),
+                        stopping,
+                        audio,
+                        status,
+                    )
+                };
+                if code != 0 {
+                    c.stop.store(true, Ordering::Release);
+                }
+                code
+            }));
+        }
+        Self { ctx, hwnd, threads }
+    }
+    pub fn finished(&self) -> bool {
+        self.ctx.stop.load(Ordering::Acquire)
+    }
+    pub fn note(&self) -> String {
+        self.ctx.note.lock().unwrap().clone()
+    }
+    pub fn take_preview(&self, enabled: bool) -> Option<Vec<u8>> {
+        self.ctx.preview_enabled.store(enabled, Ordering::Relaxed);
+        let mut data = self.ctx.preview.lock().unwrap().take()?;
+        if !enabled {
+            return None;
+        }
+        for px in data.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Some(data)
+    }
+    pub fn stats(&self) -> (f64, usize) {
+        let ring = self.ctx.replay.lock().unwrap();
+        (ring.seconds(), ring.bytes())
+    }
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        self.ctx.replay.lock().unwrap().snapshot()
+    }
+    pub fn pending_save(&self) -> Result<impl FnOnce() -> Snapshot + Send + use<>, String> {
+        let mut saved = self.snapshot()?;
+        let ctx = self.ctx.clone();
+        let audio = self.threads.len() > 1;
+        Ok(move || {
+            if audio {
+                thread::sleep(Duration::from_millis(200));
+                ctx.replay.lock().unwrap().finish_audio(&mut saved);
+            }
+            saved
+        })
+    }
+    pub fn resize(&self, cfg: &Settings) {
+        self.ctx.gains.store(levels(cfg.gains), Ordering::Relaxed);
+        self.ctx
+            .replay
+            .lock()
+            .unwrap()
+            .set_limits(cfg.seconds, cfg.cap());
+    }
+    pub fn stop(&mut self) -> bool {
+        self.ctx.stop.store(true, Ordering::Release);
+        let mut ok = !self.threads.is_empty();
+        for t in self.threads.drain(..) {
+            ok &= matches!(t.join(), Ok(0));
+        }
+        ok
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn smoke(path: &Path, speed: i32, seconds: u64) -> Result<(), String> {
+    let config = Settings {
+        speed,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut session = Session::start(0, &config);
+    while !session.finished() && start.elapsed() < Duration::from_secs(seconds) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !session.stop() {
+        return Err(format!("Native capture failed: {}", session.note()));
+    }
+    let frames = session.ctx.frames.load(Ordering::Relaxed);
+    let packets = session.ctx.audio.load(Ordering::Relaxed);
+    let (length, bytes) = session.stats();
+    eprintln!(
+        "speed={speed} frames={frames} audio={packets} duration={length:.3} bytes={bytes} elapsed={:.3}",
+        start.elapsed().as_secs_f64()
+    );
+    if frames < 2 || packets < 2 || length < 1.0 {
+        return Err("Incomplete synthetic replay".into());
+    }
+    session.snapshot()?.write_mp4(path)
+}
+
+#[test]
+fn gain_channels_are_independent() {
+    assert_eq!(levels([0, 0]), 65536 | (65536 << 32));
+    let both = levels([-60, 6]);
+    assert_eq!(both as u32, 0);
+    assert!((130700..131000).contains(&(both >> 32)));
+    assert_eq!(levels([6, -60]), both >> 32);
+}
+
+#[test]
+#[ignore = "Windows hardware encoder required"]
+fn live_previews_are_opt_in_and_stop() {
+    let mut s = Session::start(0, &Settings::default());
+    thread::sleep(Duration::from_millis(650));
+    assert!(s.take_preview(true).is_none());
+    let mut frames = vec![];
+    let start = Instant::now();
+    while frames.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(60));
+        if let Some(frame) = s.take_preview(true) {
+            frames.push(frame);
+        }
+    }
+    assert_eq!(frames.len(), 2, "{}", s.note());
+    assert_eq!(frames[0].len(), 640 * 360 * 4);
+    assert_ne!(&frames[0][..4], &frames[1][..4]);
+    s.take_preview(false);
+    thread::sleep(Duration::from_millis(700));
+    assert!(s.take_preview(true).is_none());
+    assert!(s.stop());
+    assert!(s.stats().0 > 1.);
+}

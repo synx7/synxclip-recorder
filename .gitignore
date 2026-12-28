@@ -1,0 +1,13 @@
+/target/
+
+# Local inspection results and unused reference assets
+/evidence.json
+/assets/clip.ico
+/assets/tray.rgba
+/assets/preview.rgba
+/assets/ArchivoWordmark.ttf
+
+# Local builds and recordings
+*.exe
+*.pdb
+*.mp4

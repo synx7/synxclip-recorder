@@ -1,0 +1,86 @@
+#define NOMINMAX
+#include <windows.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <wrl/client.h>
+#include <string>
+using Microsoft::WRL::ComPtr;
+
+namespace {
+struct Apartment {
+    HRESULT hr = CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    ~Apartment() { if (SUCCEEDED(hr)) CoUninitialize(); }
+};
+constexpr auto runKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr auto app=L"synxclip";
+}
+
+extern "C" int clip_startup(int enable, const wchar_t* exe) {
+    std::wstring cmd=L"\""+std::wstring(exe)+L"\"";
+    if(enable<0) {
+        wchar_t value[32768]{};
+        DWORD size=sizeof(value);
+        return RegGetValueW(HKEY_CURRENT_USER,runKey,app,RRF_RT_REG_SZ,nullptr,value,&size)==ERROR_SUCCESS && cmd==value;
+    }
+    if(!enable) {
+        auto err=RegDeleteKeyValueW(HKEY_CURRENT_USER,runKey,app);
+        return err==ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
+    }
+    return RegSetKeyValueW(HKEY_CURRENT_USER,runKey,app,REG_SZ,cmd.c_str(),DWORD((cmd.size()+1)*sizeof(wchar_t)));
+}
+
+// Read the endpoint name without opening a stream.
+extern "C" void clip_microphone(wchar_t* out, size_t count) {
+    Apartment apt;
+    ComPtr<IMMDeviceEnumerator> devices;
+    ComPtr<IMMDevice> mic;
+    ComPtr<IPropertyStore> props;
+    PROPVARIANT value{};
+    if(SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&devices))) &&
+       SUCCEEDED(devices->GetDefaultAudioEndpoint(eCapture,eConsole,&mic)) &&
+       SUCCEEDED(mic->OpenPropertyStore(STGM_READ,&props)) &&
+       SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName,&value)) && value.vt==VT_LPWSTR)
+        wcsncpy_s(out,count,value.pwszVal,_TRUNCATE);
+    PropVariantClear(&value);
+}
+
+// Only called following a successful export and an explicit opt-in.
+extern "C" bool clip_recycle(const wchar_t* path) {
+    Apartment apt;
+    ComPtr<IFileOperation> op;
+    ComPtr<IShellItem> item;
+    BOOL aborted=TRUE;
+    return GetDriveTypeW(std::wstring(path,3).c_str())==DRIVE_FIXED &&
+           SUCCEEDED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&op))) &&
+           SUCCEEDED(SHCreateItemFromParsingName(path,nullptr,IID_PPV_ARGS(&item))) &&
+           SUCCEEDED(op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOERRORUI)) &&
+           SUCCEEDED(op->DeleteItem(item.Get(),nullptr)) && SUCCEEDED(op->PerformOperations()) &&
+           SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && !aborted;
+}
+
+extern "C" void clip_feedback(bool sound, bool notify) {
+    if(sound) MessageBeep(MB_OK);
+    if(!notify) return;
+    HWND w=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
+    if(!w) return;
+    NOTIFYICONDATAW data{};
+    data.cbSize=sizeof(data);
+    data.hWnd=w;
+    data.uID=1;
+    data.uFlags=NIF_ICON|NIF_TIP;
+    data.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));
+    wcscpy_s(data.szTip,app);
+    if(Shell_NotifyIconW(NIM_ADD,&data)){
+        data.uFlags=NIF_INFO;
+        data.dwInfoFlags=NIIF_USER|NIIF_NOSOUND;
+        data.hBalloonIcon=data.hIcon;
+        wcscpy_s(data.szInfoTitle,app);
+        wcscpy_s(data.szInfo,L"Clip saved");
+        Shell_NotifyIconW(NIM_MODIFY,&data);
+        Sleep(5000);
+        Shell_NotifyIconW(NIM_DELETE,&data);
+    }
+    DestroyWindow(w);
+}

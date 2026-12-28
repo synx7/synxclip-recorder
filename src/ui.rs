@@ -1,0 +1,715 @@
+use crate::{
+    engine::{Command, Status},
+    library::{self, Library},
+    picture, windows,
+};
+use rune::{AppHandle, Color, Cx, El, Family, ScrollSpec, TextStyle, Tx, col, el, hex, row, text};
+use std::sync::mpsc::Sender;
+use synxclip::settings::{self, Settings};
+const WHITE: &str = "#f5f5f5";
+const GREY: &str = "#909090";
+const DIM: &str = "#565656";
+const BG: &str = "#060606";
+pub struct Model {
+    pub tx: Sender<Command>,
+    brand: rune::Pixels,
+    pub draft: Settings,
+    pub applied: Settings,
+    pub status: Status,
+    pub message: String,
+    toast: Option<(String, std::time::Instant)>,
+    pub library: Library,
+    pub live: Option<rune::Pixels>,
+    recent: std::collections::VecDeque<(std::time::Instant, rune::Pixels)>,
+    pub hover_live: bool,
+    pub handle: Option<AppHandle<Model>>,
+    page: usize,
+    prefs: preferences::State,
+    scroll_thumb: rune::Live<[f32; 2]>,
+    number: String,
+    before_drag: Option<Settings>,
+    picker: Vec<std::path::PathBuf>,
+}
+impl Model {
+    pub fn new(tx: Sender<Command>, cfg: Settings) -> Self {
+        Self {
+            tx,
+            brand: rune::Pixels::from_rgba(
+                224,
+                56,
+                include_bytes!("../assets/brand/title.rgba").to_vec(),
+            ),
+            applied: cfg.clone(),
+            draft: cfg,
+            status: Status::default(),
+            message: String::new(),
+            toast: None,
+            library: Library::default(),
+            live: None,
+            recent: Default::default(),
+            hover_live: false,
+            handle: None,
+            page: if std::env::args().any(|a| a == "--settings") {
+                2
+            } else {
+                0
+            },
+            prefs: Default::default(),
+            scroll_thumb: rune::Live::new([0., 0.]),
+            number: String::new(),
+            before_drag: None,
+            picker: Vec::new(),
+        }
+    }
+    pub fn toast(&mut self, text: String) {
+        self.toast = Some((text, std::time::Instant::now()));
+    }
+    pub fn clear_previews(&mut self) {
+        self.live = None;
+        self.recent.clear();
+        self.hover_live = false;
+    }
+    pub fn preview(&mut self, path: &std::path::Path, rgba: Vec<u8>) {
+        if path != self.status.target
+            || !self
+                .handle
+                .as_ref()
+                .is_some_and(|h| h.is_visible() && h.is_minimized() != Some(true))
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.recent.back().is_none_or(|(t, _)| {
+            t.elapsed().as_secs_f64() >= (self.applied.seconds as f64 / 30.).max(0.9)
+        }) {
+            let mut small = Vec::with_capacity(80 * 45 * 4);
+            for row in rgba.as_chunks::<{ 640 * 4 }>().0.iter().skip(4).step_by(8) {
+                for px in row.as_chunks::<4>().0.iter().skip(4).step_by(8) {
+                    small.extend_from_slice(px);
+                }
+            }
+            self.recent
+                .push_back((now, rune::Pixels::from_rgba(80, 45, small)));
+            while self.recent.len() > 34 {
+                self.recent.pop_front();
+            }
+        }
+        self.live = Some(rune::Pixels::from_rgba(640, 360, rgba));
+    }
+    pub fn receive(&mut self, status: Status) {
+        if status.active && !self.status.active && self.applied.audio & 1 != 0 {
+            self.library.mute_for_capture();
+        }
+        if self.status.target != status.target || !status.active {
+            self.clear_previews();
+        }
+        let saved = status.result != self.status.result && status.result.starts_with("Saved ");
+        self.status = status;
+        if saved && self.handle.as_ref().is_some_and(|h| h.is_visible()) {
+            self.reload();
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(h) = self.handle.clone() {
+            self.library.refresh(h, self.applied.directory());
+        }
+    }
+    fn busy(&self) -> bool {
+        self.status.active || self.status.waiting
+    }
+    pub fn changed(&mut self) {
+        if self.draft.desktop {
+            self.draft.auto = false;
+            self.draft.on_launch = false;
+        }
+        if self.status.active && !self.draft.compatible(&self.applied) {
+            self.message = "Stop replay to apply these changes. Save your clip first.".into();
+            return;
+        }
+        match self.draft.save() {
+            Ok(()) => {
+                self.commit();
+                self.message.clear();
+                if self.busy() {
+                    let _ = self.tx.send(Command::Apply(self.applied.clone()));
+                }
+            }
+            Err(e) => self.message = e.to_string(),
+        }
+    }
+    fn commit(&mut self) {
+        let old = std::mem::replace(&mut self.applied, self.draft.clone());
+        if old.keys != self.applied.keys {
+            let _ = self.tx.send(Command::Bind(self.applied.keys));
+        }
+        if old.folder != self.applied.folder {
+            self.reload();
+            self.inspect_preferences();
+        }
+    }
+    pub fn shortcut_toggle(&mut self) {
+        if self.prefs.edit.is_none() {
+            if self.draft.desktop && !self.busy() {
+                self.message = "Start full desktop replay from the status button.".into();
+                return;
+            }
+            self.toggle();
+        }
+    }
+    fn toggle(&mut self) {
+        if self.busy() {
+            let _ = self.tx.send(Command::Stop);
+            if self.applied != self.draft {
+                match self.draft.save() {
+                    Ok(()) => {
+                        self.commit();
+                        self.message.clear()
+                    }
+                    Err(e) => self.message = e.to_string(),
+                }
+            }
+        } else if !self.draft.desktop && self.draft.game.as_os_str().is_empty() {
+            self.library.pause();
+            self.page = 1;
+            self.picker = if self.draft.games().next().is_none() {
+                windows::choices()
+            } else {
+                vec![]
+            };
+        } else {
+            self.changed();
+            if self.draft == self.applied {
+                let _ = self.tx.send(Command::Arm(self.applied.clone()));
+            }
+        }
+    }
+    fn save_clip(&mut self) {
+        let _ = self.tx.send(Command::Save);
+    }
+}
+fn c(s: &str) -> Color {
+    hex(s).unwrap()
+}
+pub fn txt(s: &str, size: f32, ink: &str) -> El {
+    text(s.to_owned())
+        .font(TextStyle::new(size, 400.).family(Family::Named("Archivo")))
+        .color(c(ink))
+}
+pub fn display(s: &str, size: f32, ink: &str) -> El {
+    text(s.to_owned())
+        .font(TextStyle::new(size, 500.).family(Family::Named("Archivo Expanded")))
+        .color(c(ink))
+}
+fn press(key: &str, label: &str, f: impl Fn(&mut Model, &mut Tx) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .center_y()
+        .on_press(f)
+}
+fn link(
+    key: &str,
+    s: &str,
+    active: bool,
+    size: f32,
+    f: impl Fn(&mut Model, &mut Tx) + 'static,
+) -> El {
+    press(key, s, f)
+        .h(38.)
+        .child(txt(s, size, if active { WHITE } else { GREY }))
+}
+fn top(s: &Model, w: f32) -> El {
+    let mut bar = row()
+        .absolute(0., 0.)
+        .size(w, 46.)
+        .window_drag()
+        .center_y()
+        .child(el().w(20.))
+        .child(
+            el().w(140.).h(46.).child(
+                el().absolute(0., 9.)
+                    .size(112., 28.)
+                    .pixels_fit(&s.brand, rune::SurfaceFit::Fit)
+                    .role("img")
+                    .label("synxclip"),
+            ),
+        );
+    for (i, (name, width)) in [("Moments", 83.), ("Games", 70.), ("Settings", 82.)]
+        .into_iter()
+        .enumerate()
+    {
+        bar = bar.child(
+            link(name, name, i == s.page, 14., move |s, tx| {
+                s.prefs.edit = None;
+                if i != s.page {
+                    if s.page == 0 {
+                        s.hover_live = false;
+                        s.library.pause();
+                    }
+                    s.page = i;
+                    if i == 2 {
+                        s.resume_settings(tx);
+                    }
+                }
+                s.picker.clear();
+                if i == 0 && !s.library.populated() {
+                    s.reload();
+                }
+            })
+            .pt(3.)
+            .w(width),
+        );
+    }
+    let status = if s.status.active {
+        if s.applied.desktop {
+            "Recording desktop"
+        } else {
+            "Recording game"
+        }
+    } else if s.status.waiting {
+        "Waiting for a game"
+    } else {
+        "Replay off"
+    };
+    bar = bar
+        .child(el().grow(1.))
+        .child(
+            press("status", "Start or stop replay", |s, _| s.toggle())
+                .h(40.)
+                .gap(8.)
+                .child(el().size(6., 6.).radius(3.).fill(c(if s.status.active {
+                    "#ff514b"
+                } else {
+                    DIM
+                })))
+                .child(txt(status, 12., GREY)),
+        )
+        .child(el().w(20.));
+    for (i, name) in ["Minimize", "Maximize", "Close"].into_iter().enumerate() {
+        let shape = match i {
+            0 => el().size(10., 1.).fill(c(GREY)),
+            1 => el().size(10., 10.).radius(2.).border(1., c(GREY)),
+            _ => el()
+                .size(16., 16.)
+                .child(
+                    el().size(15., 1.)
+                        .absolute(0., 7.)
+                        .rotate(std::f32::consts::FRAC_PI_4)
+                        .fill(c(GREY)),
+                )
+                .child(
+                    el().size(15., 1.)
+                        .absolute(0., 7.)
+                        .rotate(-std::f32::consts::FRAC_PI_4)
+                        .fill(c(GREY)),
+                ),
+        };
+        bar = bar.child(
+            press(name, name, move |s, tx| match i {
+                0 => {
+                    s.library.pause();
+                    s.clear_previews();
+                    tx.minimize()
+                }
+                1 => tx.toggle_maximized(),
+                _ => match s.applied.close {
+                    settings::Close::Taskbar => tx.minimize(),
+                    settings::Close::Tray => tx.close_window(),
+                    settings::Close::Quit => tx.quit(),
+                },
+            })
+            .size(46., 46.)
+            .center()
+            .hover(c(if i == 2 { "#9c2428" } else { "#202020" }))
+            .child(shape),
+        );
+    }
+    bar
+}
+pub fn timeline(s: &Model, w: f32) -> El {
+    let length = s.applied.seconds;
+    let track = w - 80.;
+    let progress = (s.status.seconds / length as f64).clamp(0., 1.) as f32;
+    let note = if s.status.active {
+        format!("Save last {:.0} seconds", s.status.seconds)
+    } else if s.status.waiting {
+        "Replay starts when a game opens".into()
+    } else {
+        "Replay is off".into()
+    };
+    let mut film = el().absolute(0., 4.).size(track, 40.).clip_rounded(6.);
+    let now = std::time::Instant::now();
+    for (i, (when, px)) in s.recent.iter().enumerate() {
+        let age = now.duration_since(*when).as_secs_f32();
+        let next = s
+            .recent
+            .get(i + 1)
+            .map_or(0., |(t, _)| now.duration_since(*t).as_secs_f32());
+        let left = (1. - age / length as f32).max(1. - progress) * track;
+        let next = next.max(age - (length as f32 / 30.).max(1.) * 1.6);
+        let right = (1. - next / length as f32) * track;
+        if right > left {
+            film = film.child(
+                el().absolute(left, 0.)
+                    .size(right - left, 40.)
+                    .pixels_fit(px, rune::SurfaceFit::Fill),
+            );
+        }
+    }
+    col()
+        .absolute(40., 390.)
+        .size(track, 75.)
+        .child(
+            row()
+                .h(23.)
+                .center_y()
+                .justify_between()
+                .child(txt(
+                    &format!("−{}:{:02}", length / 60, length % 60),
+                    12.,
+                    DIM,
+                ))
+                .child(txt("Now", 12., DIM)),
+        )
+        .child(
+            press("replay", &note, |s, _| {
+                if s.status.active {
+                    s.hover_live = false;
+                    s.save_clip()
+                } else if !s.busy() {
+                    s.toggle()
+                }
+            })
+            .w_full()
+            .h(48.)
+            .center_y()
+            .child(
+                el().absolute(0., 4.)
+                    .size(track, 40.)
+                    .fill(c("#010101"))
+                    .radius(7.),
+            )
+            .child(
+                el().absolute(track * (1. - progress), 4.)
+                    .size(progress * track, 40.)
+                    .fill(c("#252525"))
+                    .radius(6.),
+            )
+            .on_hover_change(|m: &mut Model, on, _| m.hover_live = on && m.live.is_some())
+            .child(film)
+            .child(
+                el().absolute(0., 4.)
+                    .size(track, 40.)
+                    .fill(Color::BLACK.alpha(if s.live.is_some() { 0.38 } else { 0. })),
+            )
+            .child(
+                el().absolute(0., 4.)
+                    .size(158., 40.)
+                    .radius(6.)
+                    .fill(Color::BLACK.alpha(if s.live.is_some() { 0.67 } else { 0. })),
+            )
+            .child(el().w(16.))
+            .child(txt(&note, 12., if s.status.active { WHITE } else { DIM }))
+            .child(
+                el().absolute(track - 1., 0.)
+                    .size(2., 48.)
+                    .fill(c(if s.status.active { WHITE } else { DIM })),
+            ),
+        )
+}
+fn moments(s: &Model, w: f32, h: f32) -> El {
+    if s.library.populated() {
+        return library::moments(s, w, h);
+    }
+    let info = if !s.status.key.is_empty() {
+        format!(
+            "Press {} in a game to save the last {} seconds",
+            s.status.key, s.applied.seconds
+        )
+    } else {
+        "Use the replay bar or tray menu to save a clip".into()
+    };
+    col()
+        .size(w, h)
+        .fill(c(BG))
+        .child(el().size(w, 465.).linear_gradient(
+            std::f32::consts::PI,
+            [(0., c("#010101")), (0.43, c("#060606")), (1., c("#010101"))],
+        ))
+        .child(live_image(s, w))
+        .child(txt(&info, 14., GREY).absolute(40., 498.))
+        .child(timeline(s, w))
+}
+pub fn live_image(s: &Model, w: f32) -> El {
+    let Some(px) = &s.live else {
+        return el().absolute(0., 0.);
+    };
+    el().size(w, 466.)
+        .absolute(0., 0.)
+        .pixels_fit(px, rune::SurfaceFit::Fill)
+        .child(el().absolute(0., 0.).size(w, 466.).linear_gradient(
+            std::f32::consts::PI,
+            [
+                (0., Color::BLACK.alpha(0.94)),
+                (0.32, Color::BLACK.alpha(0.12)),
+                (0.68, Color::BLACK.alpha(0.30)),
+                (1., Color::BLACK),
+            ],
+        ))
+        .child(
+            display(&Settings::game_name(&s.status.target), 46., WHITE)
+                .w(w - 80.)
+                .truncate()
+                .absolute(40., 302.),
+        )
+        .child(
+            txt(
+                if s.status.note.starts_with("Game hidden") {
+                    "Game minimized  ·  Last frame"
+                } else {
+                    "Live replay"
+                },
+                14.,
+                WHITE,
+            )
+            .absolute(40., 365.),
+        )
+}
+fn switch(key: &str, on: bool, f: impl Fn(&mut Model) + 'static) -> El {
+    let name = if on { "Records" } else { "Won't record" };
+    press(key, name, move |s, _| f(s))
+        .gap(16.)
+        .h(46.)
+        .child(
+            el().size(36., 20.)
+                .radius(10.)
+                .fill(c(if on { WHITE } else { "#383838" }))
+                .child(
+                    el().size(16., 16.)
+                        .radius(8.)
+                        .absolute(if on { 18. } else { 2. }, 2.)
+                        .fill(c(if on { "#030303" } else { GREY })),
+                ),
+        )
+        .child(txt(name, 18., if on { WHITE } else { GREY }))
+}
+fn picker(s: &Model) -> El {
+    let mut area = col()
+        .gap(10.)
+        .child(link(
+            "choose",
+            "Add a game synxclip missed",
+            true,
+            20.,
+            |s, _| {
+                if !s.picker.is_empty() {
+                    s.picker.clear();
+                    return;
+                }
+                s.picker = windows::choices()
+                    .into_iter()
+                    .filter(|p| !s.draft.games().any(|g| g == p))
+                    .collect();
+                if s.picker.is_empty() {
+                    s.toast("Open the game to select its window.".into());
+                }
+            },
+        ))
+        .child(txt("Pick it from the apps running now", 14., GREY));
+    for (i, p) in s.picker.iter().enumerate() {
+        let path = p.clone();
+        let title = p.file_name().unwrap_or_default().to_string_lossy();
+        area = area.child(link(
+            &format!("pick{i}"),
+            &title,
+            false,
+            17.,
+            move |s, _| {
+                if !s.draft.games().any(|g| g == &path) {
+                    if s.draft.game.as_os_str().is_empty() {
+                        s.draft.game = path.clone();
+                    } else {
+                        s.draft.disabled_games.push(path.clone());
+                    }
+                }
+                s.picker.clear();
+                s.changed();
+            },
+        ));
+    }
+    area
+}
+fn games(s: &Model, w: f32, h: f32) -> El {
+    let mut list = col()
+        .absolute(40., 88.)
+        .size(w - 80., h - 92.)
+        .scroll(ScrollSpec::default())
+        .gap(22.)
+        .child(txt("Your games", 14., GREY));
+    if s.draft.games().next().is_none() {
+        list = list.child(display("No games found yet", 26., WHITE));
+    }
+    for (idx, path) in s.draft.games().enumerate() {
+        let name = Settings::game_name(path);
+        let (info, thumbnail) = s.library.game_summary(&name);
+        let mut cover = el().size(160., 90.).radius(8.).fill(c("#101010")).center();
+        let active = path == &s.status.target;
+        let live = s.live.as_ref().filter(|_| active);
+        if let Some(library::Cover {
+            index: i,
+            generation: g,
+            ..
+        }) = thumbnail
+        {
+            cover = cover
+                .key(format!("cover-{g}-{i}"))
+                .on_visible(move |s: &mut Model, on, _| s.library.cover_visible(i, g, on));
+        }
+        if let Some(px) = live.or_else(|| thumbnail.and_then(|cover| cover.image)) {
+            cover = cover.pixels_fit(px, rune::SurfaceFit::Fill);
+        } else {
+            cover = cover.child(display(&name.chars().take(1).collect::<String>(), 34., DIM));
+        }
+        let on = s.busy() && !s.applied.desktop && s.applied.enabled_games().any(|p| p == path);
+        let path = path.clone();
+        let info = if active {
+            format!(
+                "{}  ·  {info}",
+                if s.status.note.starts_with("Game hidden") {
+                    "Minimized"
+                } else {
+                    "Recording"
+                }
+            )
+        } else {
+            info
+        };
+        let text_width = (w - 440.).clamp(240., 470.);
+        list = list.child(
+            row()
+                .h(90.)
+                .gap(24.)
+                .center_y()
+                .child(cover)
+                .child(
+                    col()
+                        .w(text_width)
+                        .gap(8.)
+                        .child(display(&name, 26., WHITE).w(text_width).truncate())
+                        .child(txt(&info, 14., GREY)),
+                )
+                .child(switch(&format!("game-{idx}"), on, move |s| {
+                    if s.applied.desktop && s.busy() {
+                        s.message = "Stop desktop replay before switching to a game.".into();
+                        return;
+                    }
+                    let recording = s.status.target == path;
+                    if !s.busy() && !on {
+                        let others: Vec<_> = s
+                            .draft
+                            .enabled_games()
+                            .filter(|p| **p != path)
+                            .cloned()
+                            .collect();
+                        if !s.draft.auto {
+                            for other in others {
+                                s.draft.set_game(other, false);
+                            }
+                        }
+                    }
+                    s.draft.desktop = false;
+                    s.draft.set_game(path.clone(), !on);
+                    s.draft.auto = s.draft.game.is_absolute();
+                    s.draft.on_launch = false;
+                    if recording {
+                        let _ = s.tx.send(Command::Stop);
+                        if let Err(e) = s.draft.save() {
+                            s.message = e.to_string();
+                            return;
+                        }
+                        s.commit();
+                        if s.applied.auto {
+                            let _ = s.tx.send(Command::Arm(s.applied.clone()));
+                        }
+                    } else if !s.busy() && !on {
+                        s.toggle()
+                    } else {
+                        s.changed()
+                    }
+                })),
+        );
+    }
+    list = list.child(picker(s));
+    list
+}
+#[path = "preferences.rs"]
+mod preferences;
+pub fn on_key(s: &mut Model, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if s.page == 0 && library::key(s, &e.key) {
+        return true;
+    }
+    preferences::on_key(s, e, tx)
+}
+pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some((_, start)) = &s.toast {
+        let left = std::time::Duration::from_secs(3).saturating_sub(start.elapsed());
+        if left.is_zero() {
+            s.toast = None;
+            changed = true;
+        } else {
+            tx.wake_after(left);
+        }
+    }
+    (s.page == 0 && s.library.tick(tx)) || changed
+}
+pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
+    let (w, h) = cx.window_size();
+    let mut root = el()
+        .w_full()
+        .h_full()
+        .fill(c(BG))
+        .child(match s.page {
+            1 => games(s, w, h),
+            2 => preferences::view(s, w, h),
+            _ => moments(s, w, h),
+        })
+        .child(top(s, w));
+    let msg = if !s.message.is_empty() {
+        &s.message
+    } else if !s.status.active && !s.status.note.is_empty() {
+        &s.status.note
+    } else if s.status.result.starts_with("Save failed") || s.status.saving {
+        &s.status.result
+    } else if let Some((text, _)) = &s.toast {
+        text
+    } else {
+        ""
+    };
+    if !msg.is_empty() {
+        root = root.child(
+            press("notice", "Dismiss", |s, _| {
+                s.message.clear();
+                s.toast = None;
+                s.status.note.clear();
+                s.status.result.clear()
+            })
+            .absolute(
+                40.,
+                if s.library.viewing() && s.page == 0 {
+                    56.
+                } else {
+                    h - 60.
+                },
+            )
+            .px(18.)
+            .h(40.)
+            .radius(20.)
+            .fill(c("#202020"))
+            .child(txt(msg, 14., WHITE)),
+        );
+    }
+    root
+}

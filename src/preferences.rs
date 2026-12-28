@@ -1,0 +1,980 @@
+//! One scroll viewport. The sidebar, page layout and scroll observer share these offsets.
+use super::*;
+use rune::{Drag, Key, KeyEvent, Phase};
+use settings::{Close, Shortcut};
+const SCROLL: &str = "settings-scroll";
+const SECTIONS: [(&str, f32); 7] = [
+    ("Capture", 0.),
+    ("Replay", 1333.),
+    ("Audio", 1713.),
+    ("Keys", 2025.),
+    ("Games", 2177.),
+    ("Storage", 2313.),
+    ("App", 2645.),
+];
+const TOP: f32 = 43.;
+const TRACK: f32 = 920.;
+const QUALITY: [(&str, i32); 4] = [
+    ("Low", 7465),
+    ("Medium", 13686),
+    ("High", 22395),
+    ("Ultra", 37325),
+];
+#[derive(Default)]
+pub(super) struct State {
+    pub active: usize,
+    pub edit: Option<Edit>,
+    space: Option<(u64, u64)>,
+    microphone: String,
+    startup: bool,
+    request: u64,
+    offset: f32,
+    goal: f32,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Edit {
+    Height,
+    Fps,
+    Key(usize),
+}
+impl Model {
+    pub(super) fn resume_settings(&mut self, tx: &mut Tx) {
+        self.prefs.goal = self.prefs.offset;
+        tx.scroll_to_y(SCROLL, self.prefs.offset);
+        self.inspect_preferences();
+    }
+    pub fn window_opened(&mut self) {
+        if self.page == 2 {
+            self.prefs.active = 0;
+            self.prefs.goal = 0.;
+            self.prefs.offset = 0.;
+            self.scroll_thumb.set([0., 0.]);
+            self.prefs.edit = None;
+            self.inspect_preferences();
+        }
+    }
+    pub(super) fn inspect_preferences(&mut self) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.prefs.request += 1;
+        let id = self.prefs.request;
+        let dir = self.applied.directory();
+        std::thread::spawn(move || {
+            let space = windows::space(&dir);
+            let name = windows::microphone();
+            let startup = windows::startup(None).unwrap_or_default();
+            handle.update(move |m, _| {
+                if m.prefs.request == id {
+                    m.prefs.space = space;
+                    m.prefs.microphone = name;
+                    m.prefs.startup = startup;
+                }
+            });
+        });
+    }
+}
+fn block(x: f32, y: f32, w: f32, h: f32, r: f32, color: &str) -> El {
+    el().size(w, h).absolute(x, y).radius(r).fill(c(color))
+}
+fn label(t: &str, x: f32, y: f32) -> El {
+    txt(t, 14., GREY).absolute(x, y)
+}
+fn flag(on: bool) -> El {
+    el().size(36., 20.)
+        .radius(10.)
+        .fill(c(if on { WHITE } else { "#383838" }))
+        .child(block(
+            if on { 18. } else { 2. },
+            2.,
+            16.,
+            16.,
+            8.,
+            if on { "#030303" } else { GREY },
+        ))
+}
+fn option(name: &str, on: bool, f: impl Fn(&mut Model) + 'static) -> El {
+    press(name, name, move |s, _| f(s))
+        .role("switch")
+        .checked(on)
+        .gap(16.)
+        .h(44.)
+        .child(flag(on))
+        .child(txt(name, 18., WHITE))
+}
+fn choice(name: &str, selected: bool, f: impl Fn(&mut Model) + 'static) -> El {
+    press(name, name, move |s, _| f(s))
+        .role("radio")
+        .checked(selected)
+        .h(32.)
+        .child(txt(name, 18., if selected { WHITE } else { DIM }))
+}
+fn number(s: &Model, which: Edit, value: i32) -> El {
+    let key = if which == Edit::Fps {
+        "custom-fps"
+    } else {
+        "custom-height"
+    };
+    let expanded = s.prefs.edit == Some(which);
+    let mut line = el()
+        .size(if expanded { 190. } else { 56. }, 38.)
+        .child(link(key, "Custom", true, 14., move |s, _| {
+            s.prefs.edit = if expanded { None } else { Some(which) };
+            s.number.clear();
+        }));
+    if expanded {
+        let text = if s.number.is_empty() {
+            value.to_string()
+        } else {
+            s.number.clone()
+        };
+        line = line.child(
+            press(&format!("{key}-apply"), "Apply", |m, _| apply_number(m))
+                .absolute(78., -14.)
+                .size(112., 48.)
+                .radius(8.)
+                .fill(c("#1b1b1b"))
+                .px(16.)
+                .child(txt(&text, 18., WHITE)),
+        );
+    }
+    line
+}
+fn apply_number(s: &mut Model) {
+    if s.number.is_empty() {
+        s.prefs.edit = None;
+        return;
+    }
+    let n = s.number.parse::<i32>().unwrap_or_default();
+    match s.prefs.edit {
+        Some(Edit::Fps) if (1..=240).contains(&n) => s.draft.fps = n,
+        Some(Edit::Height) if (144..=4320).contains(&n) && n % 2 == 0 => s.draft.height = n as u32,
+        Some(Edit::Fps) => {
+            s.message = "Choose 1 to 240 fps".into();
+            return;
+        }
+        _ => {
+            s.message = "Choose an even height from 144 to 4320 pixels".into();
+            return;
+        }
+    }
+    s.prefs.edit = None;
+    s.changed()
+}
+pub fn on_key(s: &mut Model, e: &KeyEvent, _: &mut Tx) -> bool {
+    if s.page != 2 {
+        return false;
+    }
+    let Some(edit) = s.prefs.edit else {
+        return false;
+    };
+    if e.key == Key::Escape {
+        s.prefs.edit = None;
+        return true;
+    }
+    if let Edit::Key(i) = edit {
+        let vk = match &e.key {
+            Key::Function(n) => 111 + u32::from(*n),
+            Key::Command(ch) => ch.to_ascii_uppercase() as u32,
+            Key::Text(t) if t.len() == 1 => t.as_bytes()[0].to_ascii_uppercase() as u32,
+            _ => return true,
+        };
+        let key = Shortcut {
+            mods: e.mods.alt as u32 + 2 * e.mods.ctrl as u32 + 4 * e.mods.shift as u32,
+            vk,
+        };
+        if !key.valid() || s.draft.keys[1 - i] == key || e.mods.logo {
+            s.message = "Use a different function key or Ctrl / Alt with a letter or digit".into();
+            return true;
+        }
+        s.draft.keys[i] = key;
+        s.prefs.edit = None;
+        s.changed();
+    } else {
+        match &e.key {
+            Key::Text(t)
+                if t.bytes().all(|v| v.is_ascii_digit()) && s.number.len() + t.len() <= 4 =>
+            {
+                s.number.push_str(t)
+            }
+            Key::Backspace => {
+                s.number.pop();
+            }
+            Key::Enter => apply_number(s),
+            Key::Tab => {
+                s.prefs.edit = None;
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+fn capture(s: &Model) -> El {
+    let d = &s.draft;
+    let mut page = el()
+        .child(picture::pane(s))
+        .child(number(s, Edit::Height, d.height as i32).absolute(544., 694.))
+        .child(label("Frame rate", 0., 870.))
+        .child(label("Quality", 0., 1029.));
+    let mut x = 0.;
+    let presets = [30, 60, 120, 144, 240];
+    for fps in presets {
+        let on = d.fps == fps;
+        let size = if on { 72. } else { 44. };
+        let width = (if fps < 100 { 2. } else { 3. }) * size * 0.7;
+        let title = fps.to_string();
+        page = page.child(
+            press(&format!("fps-{fps}"), &title, move |s, _| {
+                s.prefs.edit = None;
+                s.draft.fps = fps;
+                s.changed();
+            })
+            .role("radio")
+            .checked(on)
+            .absolute(x, 964. - size * 0.9)
+            .size(width + 4., size * 1.12)
+            .child(display(&title, size, if on { WHITE } else { DIM })),
+        );
+        x += width + 48.;
+    }
+    page = page.child(number(s, Edit::Fps, d.fps).absolute(x, 940.));
+    if s.prefs.edit == Some(Edit::Fps) {
+        let current = match d.speed {
+            0 => "Fastest",
+            25 => "Fast",
+            33 => "Balanced",
+            _ => "Driver default",
+        };
+        page = page.child(
+            link(
+                "speed",
+                &format!("Encoding speed  ·  {current}"),
+                true,
+                14.,
+                |m, _| {
+                    m.draft.speed = match m.draft.speed {
+                        -1 => 0,
+                        0 => 25,
+                        25 => 33,
+                        _ => -1,
+                    };
+                    m.changed()
+                },
+            )
+            .absolute(0., 984.),
+        );
+        for (i, kbps) in [12000, 16000].into_iter().enumerate() {
+            let name = format!("{} Mbps", kbps / 1000);
+            page = page.child(
+                link(&name, &name, d.kbps == kbps, 14., move |m, _| {
+                    m.draft.kbps = kbps;
+                    m.changed()
+                })
+                .absolute(290. + 92. * i as f32, 984.),
+            );
+        }
+    }
+    if !presets.contains(&d.fps) && s.prefs.edit != Some(Edit::Fps) {
+        page = page.child(display(&d.fps.to_string(), 32., WHITE).absolute(x + 76., 939.));
+    }
+    for (i, (name, rate)) in QUALITY.into_iter().enumerate() {
+        let selected = d.kbps == rate;
+        let length = 534. * rate as f32 / 37325.;
+        let info = format!(
+            "{} MB/min · {} Mbps",
+            (rate as f64 * 7500. / 1048576.).round() as i32,
+            (rate + 500) / 1000
+        );
+        page = page.child(
+            press(name, name, move |s, _| {
+                s.draft.kbps = rate;
+                s.changed()
+            })
+            .role("radio")
+            .checked(selected)
+            .absolute(0., 1054. + 44. * i as f32)
+            .size(TRACK, 44.)
+            .child(txt(name, 18., if selected { WHITE } else { GREY }).w(128.))
+            .child(el().size(length, 8.).radius(4.).fill(c(if selected {
+                WHITE
+            } else {
+                "#272727"
+            })))
+            .child(el().w(16.))
+            .child(txt(&info, 14., if selected { WHITE } else { DIM })),
+        );
+    }
+    if !QUALITY.iter().any(|&(_, v)| v == d.kbps) {
+        page = page.child(
+            txt(
+                &format!("Custom  ·  {:.1} Mbps", d.kbps as f32 / 1000.),
+                16.,
+                WHITE,
+            )
+            .absolute(0., 1240.),
+        );
+    }
+    page
+}
+fn slider(key: &str, update: impl Fn(&mut Settings, f32) + 'static) -> El {
+    el().key(key.to_string())
+        .role("slider")
+        .label(key.to_string())
+        .size(TRACK, 48.)
+        .on_drag(move |s: &mut Model, d: &mut Drag, _| {
+            if d.cancelled || d.escaped {
+                if let Some(before) = s.before_drag.take() {
+                    s.draft = before;
+                }
+                return;
+            }
+            if matches!(d.phase, Phase::Down) {
+                s.before_drag = Some(s.draft.clone());
+            }
+            update(&mut s.draft, (d.x / TRACK).clamp(0., 1.));
+            if matches!(d.phase, Phase::Up) {
+                s.before_drag = None;
+                s.changed();
+            }
+        })
+}
+fn replay(s: &Model) -> El {
+    let d = &s.draft;
+    let length = d.seconds;
+    let value = format!("{}:{:02}", length / 60, length % 60);
+    let x = TRACK * length as f32 / 300.;
+    let info = if d.expected_bytes() > d.cap() {
+        "384 MiB limit may shorten replay".to_owned()
+    } else {
+        format!("uses {} MB of memory", d.expected_bytes() / 1000000)
+    };
+    let mut panel = el()
+        .child(label("Replay length", 0., 10.))
+        .child(
+            row()
+                .absolute(0., 20.)
+                .gap(25.)
+                .child(display(&value, 118., WHITE))
+                .child(txt(&info, 14., GREY).pt(102.)),
+        )
+        .child(
+            slider("Replay length", |d, v| {
+                d.seconds = ((v * 300.).round() as u32).max(5)
+            })
+            .absolute(0., 169.)
+            .child(block(0., 23., TRACK, 2., 1., "#262626"))
+            .child(block(0., 22., x, 4., 2., WHITE))
+            .child(block(x - 4., 4., 8., 40., 4., WHITE)),
+        );
+    for i in 0..=30 {
+        let x = TRACK * i as f32 / 30.;
+        let (height, ink) = if i % 6 == 0 {
+            (14., GREY)
+        } else if i % 3 == 0 {
+            (10., DIM)
+        } else {
+            (6., "#272727")
+        };
+        if (x - TRACK * length as f32 / 300.).abs() > 4. {
+            panel = panel.child(block(x.min(TRACK - 1.), 203., 1., height, 0., ink));
+        }
+        if i % 6 == 0 {
+            let label = if i == 0 {
+                "0".into()
+            } else {
+                format!("{}:00", i / 6)
+            };
+            panel =
+                panel.child(txt(&label, 12., DIM).absolute((x - 12.).clamp(0., TRACK - 24.), 222.));
+        }
+    }
+    panel.child(label("Start replay", 0., 274.)).child(
+        row()
+            .gap(32.)
+            .absolute(0., 297.)
+            .child(choice("When a game opens", !d.on_launch, |s| {
+                s.draft.on_launch = false;
+                set_auto(s, true)
+            }))
+            .child(choice("When synxclip starts", d.on_launch, |s| {
+                if s.draft.desktop || !s.draft.game.is_absolute() {
+                    s.message = "Choose a game first. Full desktop starts manually.".into();
+                    return;
+                }
+                s.draft.on_launch = true;
+                s.draft.auto = false;
+                s.changed();
+            })),
+    )
+}
+fn set_auto(s: &mut Model, on: bool) {
+    if on && (s.draft.desktop || !s.draft.game.is_absolute()) {
+        s.message = "Choose a game first. Full desktop starts manually.".into();
+        return;
+    }
+    s.draft.auto = on;
+    if on {
+        s.draft.on_launch = false;
+    }
+    if on && !s.busy() {
+        s.toggle()
+    } else {
+        s.changed()
+    }
+}
+fn audio(s: &Model) -> El {
+    let d = &s.draft;
+    let mut panel = el().child(label("Audio", 0., 10.));
+    for (i, name) in [
+        if d.desktop {
+            "System audio"
+        } else {
+            "Game audio"
+        },
+        "Microphone",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 120. * i as f32;
+        let bit = 1 << i;
+        let enabled = d.audio & bit != 0;
+        let db = d.gains[i];
+        let x = (db + 60) as f32 / 66. * TRACK;
+        let mut line = press(name, name, move |s, _| {
+            s.draft.audio ^= bit;
+            s.changed()
+        })
+        .role("switch")
+        .checked(enabled)
+        .absolute(0., y + 33.)
+        .size(TRACK, 40.)
+        .child(txt(name, 18., if enabled { WHITE } else { "#626262" }));
+        if i == 0 && !d.desktop {
+            line = line
+                .child(el().w(12.))
+                .child(txt("All system output", 14., DIM));
+        }
+        if i == 1 {
+            line = line.child(el().w(12.)).child(txt(
+                &s.prefs.microphone,
+                14.,
+                if enabled { GREY } else { "#404040" },
+            ))
+        }
+        let track = slider(&format!("{name} volume"), move |d, v| {
+            d.gains[i] = (v * 66.).round() as i32 - 60
+        })
+        .absolute(0., y + 69.)
+        .child(block(0., 8., TRACK, 32., 8., "#111111"))
+        .child(block(0., 8., x, 32., 8., "#1b1b1b"))
+        .child(block(x - 3., 2., 6., 44., 3., WHITE))
+        .child(txt("−60", 12., DIM).absolute(0., 52.))
+        .child(txt("0 dB", 12., DIM).absolute(TRACK * 60. / 66. - 12., 52.))
+        .child(txt("+6", 12., DIM).absolute(TRACK - 14., 52.));
+        panel = panel
+            .child(
+                line.child(el().grow(1.))
+                    .child(txt(
+                        &format!("{db} dB"),
+                        14.,
+                        if enabled { WHITE } else { DIM },
+                    ))
+                    .child(el().w(16.))
+                    .child(flag(enabled)),
+            )
+            .child(track.opacity(if enabled { 1. } else { 0.35 }));
+    }
+    panel
+}
+fn keys(s: &Model) -> El {
+    let mut panel = el();
+    for (i, title) in ["Save last minute", "Start or stop recording"]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 400. * i as f32;
+        let actual = if i == 0 {
+            &s.status.key
+        } else {
+            &s.status.toggle_key
+        };
+        let configured = s.draft.keys[i].label();
+        let recording = s.prefs.edit == Some(Edit::Key(i));
+        let mut line = press(title, title, move |s, _| {
+            s.prefs.edit = if recording { None } else { Some(Edit::Key(i)) }
+        })
+        .absolute(x, 37.)
+        .h(64.)
+        .gap(16.);
+        if recording {
+            line = line.child(txt("Press a shortcut  ·  Esc to cancel", 18., WHITE))
+        } else {
+            let parts: Vec<_> = configured.split_whitespace().collect();
+            let compact = parts.len() > 2;
+            if compact {
+                line = line.gap(8.)
+            }
+            for (n, item) in parts.iter().enumerate() {
+                if n > 0 {
+                    line = line.child(txt("+", if compact { 18. } else { 30. }, DIM));
+                }
+                line = line.child(
+                    row()
+                        .h(64.)
+                        .px(if compact { 12. } else { 24. })
+                        .center_y()
+                        .radius(8.)
+                        .fill(c("#1b1b1b"))
+                        .child(display(item, if compact { 20. } else { 28. }, WHITE)),
+                );
+            }
+        }
+        panel = panel.child(label(title, x, 10.)).child(line);
+        if actual != &configured && !recording {
+            let shortcut = configured.replace(' ', "+");
+            let msg = if actual.is_empty() {
+                format!("{shortcut} is unavailable")
+            } else {
+                format!("{shortcut} is in use. Using {}", actual.replace(' ', "+"))
+            };
+            panel = panel.child(txt(&msg, 12., "#ff402c").absolute(x, 114.));
+        }
+    }
+    panel
+}
+fn game_settings(s: &Model) -> El {
+    el().child(label("Games", 0., 10.))
+        .child(
+            option("Find games automatically", s.draft.auto, |s| {
+                set_auto(s, !s.draft.auto)
+            })
+            .absolute(0., 39.),
+        )
+        .child(
+            link("manage-games", "Manage games", true, 14., |s, _| {
+                s.prefs.edit = None;
+                s.page = 1;
+            })
+            .absolute(400., 42.),
+        )
+}
+fn open(s: &mut Model, path: std::path::PathBuf) {
+    if let Err(e) = std::fs::create_dir_all(&path)
+        .and_then(|_| std::process::Command::new("explorer.exe").arg(path).spawn())
+    {
+        s.message = e.to_string()
+    }
+}
+fn gb(v: u64) -> String {
+    format!("{:.0} GB", v as f64 / 1073741824.)
+}
+fn storage(s: &Model) -> El {
+    let dir = s.draft.directory();
+    let path = dir.to_string_lossy();
+    let mut panel = el().child(label("Storage", 0., 10.));
+    if let Some((free, total)) = s.prefs.space {
+        let drive = path.split('\\').next().unwrap_or_default();
+        let used = total.saturating_sub(free);
+        let clips = s.library.bytes().min(used);
+        let len = |v: u64| TRACK * (v as f64 / total as f64) as f32;
+        let size = if clips < 1048576 {
+            format!("{} KB", clips / 1024)
+        } else if clips < 1073741824 {
+            format!("{} MB", clips / 1048576)
+        } else {
+            gb(clips)
+        };
+        panel = panel
+            .child(
+                row()
+                    .absolute(0., 29.)
+                    .gap(20.)
+                    .child(display(&gb(free), 44., WHITE))
+                    .child(txt(&format!("free of {} on {drive}", gb(total)), 14., GREY).pt(27.)),
+            )
+            .child(block(0., 97., TRACK, 12., 6., "#1b1b1b"))
+            .child(block(0., 97., len(used), 12., 6., DIM))
+            .child(block(0., 97., len(clips), 12., 6., WHITE))
+            .child(block(len(used), 97., 2., 12., 0., BG))
+            .child(
+                row()
+                    .absolute(0., 120.)
+                    .w(TRACK)
+                    .child(txt("synxclip", 12., WHITE))
+                    .child(txt(&format!("  {size}"), 12., GREY).w(125.))
+                    .child(txt(
+                        &format!("Other files  {}", gb(used - clips)),
+                        12.,
+                        GREY,
+                    ))
+                    .child(el().grow(1.))
+                    .child(txt(&format!("Free  {}", gb(free)), 12., GREY)),
+            );
+    } else {
+        panel = panel.child(label("Drive space unavailable", 0., 54.))
+    }
+    let display_path = if path.chars().count() > 62 {
+        format!(
+            "{}…{}",
+            path.chars().take(17).collect::<String>(),
+            path.chars()
+                .skip(path.chars().count() - 40)
+                .collect::<String>()
+        )
+    } else {
+        path.to_string()
+    };
+    panel
+        .child(
+            row()
+                .absolute(0., 158.)
+                .center_y()
+                .gap(24.)
+                .child(txt(&display_path, 18., WHITE))
+                .child(link("change-folder", "Change", true, 14., |s, tx| {
+                    if s.library.trimming() {
+                        s.message = "Finish trimming before changing folders.".into();
+                        return;
+                    }
+                    tx.open_folder(
+                        Default::default(),
+                        |s: &mut Model, result, _| match result {
+                            Ok(Some(p)) => {
+                                s.draft.folder = Some(p);
+                                s.changed()
+                            }
+                            Ok(None) => {}
+                            Err(e) => s.message = e.to_string(),
+                        },
+                    );
+                }))
+                .child(link("open-folder", "Open folder", true, 14., |s, _| {
+                    open(s, s.draft.directory())
+                })),
+        )
+        .child(label("After trimming", 0., 226.))
+        .child(
+            row()
+                .absolute(0., 249.)
+                .gap(32.)
+                .child(choice("Keep the original", !s.draft.recycle, |s| {
+                    s.draft.recycle = false;
+                    s.changed()
+                }))
+                .child(choice(
+                    "Move the original to the Recycle Bin",
+                    s.draft.recycle,
+                    |s| {
+                        s.draft.recycle = true;
+                        s.changed()
+                    },
+                )),
+        )
+}
+fn app(s: &Model) -> El {
+    let d = &s.draft;
+    let mut close = row().absolute(0., 265.).gap(32.);
+    for (name, mode) in [
+        ("Minimize to taskbar", Close::Taskbar),
+        ("Hide to tray", Close::Tray),
+        ("Quit", Close::Quit),
+    ] {
+        close = close.child(choice(name, d.close == mode, move |s| {
+            s.draft.close = mode;
+            s.changed()
+        }));
+    }
+    let muted = |name: &str| {
+        row()
+            .gap(16.)
+            .h(44.)
+            .center_y()
+            .child(flag(false))
+            .child(txt(name, 18., GREY))
+    };
+    el().child(label("App", 0., 10.))
+        .child(
+            option(
+                "Start with Windows",
+                s.prefs.startup,
+                |s| match windows::startup(Some(!s.prefs.startup)) {
+                    Ok(v) => {
+                        s.prefs.request += 1;
+                        s.prefs.startup = v
+                    }
+                    Err(e) => s.message = e.to_string(),
+                },
+            )
+            .absolute(0., 31.),
+        )
+        .child(
+            option("Start minimized", d.startup_tray, |s| {
+                s.draft.startup_tray = !s.draft.startup_tray;
+                s.changed()
+            })
+            .absolute(0., 75.),
+        )
+        .child(
+            option("Sound when a clip is saved", d.sound, |s| {
+                s.draft.sound = !s.draft.sound;
+                s.changed()
+            })
+            .absolute(0., 119.),
+        )
+        .child(
+            option("Show a notification when a clip is saved", d.notify, |s| {
+                s.draft.notify = !s.draft.notify;
+                s.changed()
+            })
+            .absolute(0., 163.),
+        )
+        .child(label("Close button", 0., 242.))
+        .child(close)
+        .child(label("Diagnostics", 0., 338.))
+        .child(muted("Send error reports").absolute(0., 355.))
+        .child(label(
+            "Error reporting is unavailable in synxclip. Diagnostics stay on this PC.",
+            52.,
+            398.,
+        ))
+        .child(txt("Send logs to support", 18., GREY).absolute(0., 469.))
+        .child(txt("Send logs…", 14., DIM).absolute(190., 472.))
+        .child(label(
+            "Support uploads are unavailable. You can open the local logs below.",
+            0.,
+            498.,
+        ))
+        .child(
+            row()
+                .absolute(0., 582.)
+                .center_y()
+                .gap(24.)
+                .child(txt(
+                    concat!("synxclip ", env!("CARGO_PKG_VERSION")),
+                    12.,
+                    DIM,
+                ))
+                .child(link("logs", "Open logs folder", true, 14., |s, _| {
+                    open(s, settings::root().join("logs"))
+                })),
+        )
+}
+fn section_at(y: f32) -> usize {
+    SECTIONS
+        .partition_point(|(_, top)| *top <= y + 1.)
+        .saturating_sub(1)
+}
+pub(super) fn view(s: &Model, w: f32, h: f32) -> El {
+    let left = (w - 960.).clamp(164., 320.);
+    let scale = ((w - left - 40.) / TRACK).clamp(0.1, 1.);
+    let viewport = h - 45.;
+    let mut nav = col()
+        .key("settings-nav")
+        .absolute(40., 88.)
+        .w(left - 52.)
+        .wheel_passes_below();
+    let full = TOP + SECTIONS[6].1 * scale + (viewport - TOP).max(668. * scale);
+    let mut body = el().size(w, full);
+    let thumb = viewport * viewport / full;
+    let limit = full - viewport;
+    let panels = [
+        capture(s),
+        replay(s),
+        audio(s),
+        keys(s),
+        game_settings(s),
+        storage(s),
+        app(s),
+    ];
+    for (i, ((name, y), panel)) in SECTIONS.into_iter().zip(panels).enumerate() {
+        let target = y * scale;
+        nav = nav.child(
+            link(
+                &format!("nav-{name}"),
+                name,
+                s.prefs.active == i,
+                18.,
+                move |s, tx| {
+                    s.prefs.edit = None;
+                    s.prefs.goal = target;
+                    tx.scroll_to_y(SCROLL, target);
+                },
+            )
+            .wheel_passes_below()
+            .h(40.),
+        );
+        let height = SECTIONS.get(i + 1).map_or(668., |next| next.1 - y);
+        body = body.child(
+            panel
+                .key(format!("section-{name}"))
+                .absolute(left, TOP + target)
+                .size(TRACK, height)
+                .origin(0., 0.)
+                .scale(scale),
+        );
+    }
+    let scroll = col()
+        .key(SCROLL)
+        .absolute(0., 45.)
+        .size(w, viewport)
+        .scroll(ScrollSpec::default())
+        .on_wheel(move |m: &mut Model, ev, tx| {
+            if ev.precise || ev.touch || ev.dy == 0. || ev.mods.ctrl {
+                return false;
+            }
+            // A three-line Windows wheel notch moved 40 px in the original Settings.
+            m.prefs.goal = (m.prefs.goal - ev.dy * 0.4).clamp(0., limit);
+            tx.scroll_to(SCROLL, 0., m.prefs.goal);
+            tx.live_only();
+            true
+        })
+        .on_scroll_offset_state(move |m: &mut Model, pos, tx| {
+            m.prefs.offset = pos.offset[1];
+            m.prefs.goal = pos.target.unwrap_or(pos.offset)[1];
+            m.scroll_thumb
+                .set([0., (viewport - thumb) * pos.offset[1] / limit]);
+            let active = section_at(pos.offset[1] / scale);
+            if active == m.prefs.active {
+                tx.live_only()
+            } else {
+                m.prefs.active = active;
+                m.prefs.edit = None;
+            }
+        })
+        .child(body);
+    let bar = el()
+        .key("scroll-track")
+        .absolute(w - 10., 45.)
+        .size(10., viewport)
+        .on_drag(move |m: &mut Model, d: &mut Drag, tx| {
+            if matches!(d.phase, Phase::Down) {
+                let relative = d.y - m.prefs.offset * viewport / full;
+                d.data = if (0.0..=thumb).contains(&relative) {
+                    relative
+                } else {
+                    thumb * 0.5
+                };
+            }
+            tx.scroll_to_y(SCROLL, ((d.y - d.data) * full / viewport).clamp(0., limit));
+            tx.live_only();
+        })
+        .child(block(6., 0., 2., thumb, 1., "#484848").live_offset(&s.scroll_thumb));
+    el().key("settings-page")
+        .size(w, h)
+        .child(scroll)
+        .child(nav)
+        .child(bar)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    fn frame(rt: &mut Runtime<Model>) {
+        rt.frame(1. / 60.);
+    }
+    fn settings_window(w: f32, h: f32) -> Runtime<Model> {
+        let mut m = Model::new(std::sync::mpsc::channel().0, Settings::default());
+        m.page = 2;
+        let mut rt = Runtime::new(
+            m,
+            super::super::view,
+            (w, h),
+            Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        for _ in 0..3 {
+            frame(&mut rt);
+        }
+        rt
+    }
+    #[test]
+    fn every_anchor_uses_the_same_scroll_viewport() {
+        for (w, h) in [(1280., 800.), (940., 626.), (1920., 1080.)] {
+            let mut rt = settings_window(w, h);
+            for i in [6, 1, 2, 4, 3, 5, 0] {
+                let name = SECTIONS[i].0;
+                let (x, y) = rt.find(&format!("nav-{name}")).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                for _ in 0..8 {
+                    frame(&mut rt);
+                }
+                let rect = rt.presented(&format!("section-{name}")).unwrap().0;
+                assert_eq!(rt.state.prefs.active, i, "{w} {name} {rect:?}");
+                assert!((rect[1] - 88.).abs() < 1., "{w} {name} {rect:?}");
+                assert_eq!(rt.find("nav-App").unwrap().1, 348.);
+            }
+        }
+    }
+    #[test]
+    fn returning_to_settings_preserves_scroll_and_sidebar() {
+        let mut rt = settings_window(1280., 800.);
+        for key in ["nav-Audio", "Moments", "Settings"] {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..8 {
+                frame(&mut rt);
+            }
+        }
+        assert_eq!(rt.state.prefs.active, 2);
+        assert_eq!(rt.state.prefs.goal, SECTIONS[2].1);
+        assert_eq!(rt.presented("section-Audio").unwrap().0[1], 88.);
+        rt.wheel_event(rune::WheelEvent::new(0., -100.).at(650., 405.));
+        for _ in 0..70 {
+            frame(&mut rt);
+        }
+        assert!(
+            (rt.state.prefs.offset - SECTIONS[2].1 - 40.).abs() < 1.,
+            "offset {}",
+            rt.state.prefs.offset
+        );
+    }
+    #[test]
+    fn replay_slider_tracks_the_rendered_ruler() {
+        for (w, h) in [(940., 626.), (1280., 800.)] {
+            let mut rt = settings_window(w, h);
+            let (x, y) = rt.find("nav-Replay").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..8 {
+                frame(&mut rt);
+            }
+            let (x, y) = rt.find("Replay length").unwrap();
+            rt.pointer_down(x, y);
+            frame(&mut rt);
+            assert_eq!(rt.state.draft.seconds, 150, "{w} {x} {y}");
+            assert_eq!(rt.state.applied.seconds, 30);
+        }
+    }
+    #[test]
+    fn scrolls_both_directions_without_sidebar_clicks() {
+        let mut rt = settings_window(1280., 800.);
+        let mut seen = [false; 7];
+        for _ in 0..88 {
+            rt.wheel_event(rune::WheelEvent::new(0., -100.).at(650., 405.));
+            for _ in 0..4 {
+                frame(&mut rt);
+            }
+            seen[rt.state.prefs.active] = true;
+        }
+        for _ in 0..70 {
+            frame(&mut rt);
+        }
+        assert_eq!(seen, [true; 7]);
+        assert_eq!(rt.state.prefs.active, 6);
+        for _ in 0..88 {
+            rt.wheel_event(rune::WheelEvent::new(0., 100.).at(64., 148.));
+            frame(&mut rt);
+        }
+        for _ in 0..70 {
+            frame(&mut rt);
+        }
+        assert_eq!(rt.state.prefs.active, 0);
+        assert!(rt.state.prefs.offset.abs() < 1.);
+    }
+}

@@ -1,0 +1,357 @@
+use crate::{ui::Model, windows};
+use rune::AppHandle;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::{
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use synxclip::{
+    capture::Session,
+    settings::{self, Settings, Shortcut},
+};
+
+pub enum Command {
+    Arm(Settings),
+    Apply(Settings),
+    #[cfg(test)]
+    TestHotkey,
+    #[cfg(test)]
+    TestPattern,
+    Stop,
+    Foreground,
+    Save,
+    Keys([String; 2], bool),
+    Bind([Shortcut; 2]),
+    Toggle,
+    Quit,
+    Saved(String),
+}
+#[derive(Default, Clone, PartialEq)]
+pub struct Status {
+    pub active: bool,
+    pub target: std::path::PathBuf,
+    pub waiting: bool,
+    pub seconds: f64,
+    pub bytes: usize,
+    pub note: String,
+    pub result: String,
+    pub saving: bool,
+    pub key: String,
+    pub toggle_key: String,
+    pub hook: bool,
+}
+
+fn publish(ui: &AppHandle<Model>, state: &Status) {
+    let v = state.clone();
+    ui.update(move |m, _| m.receive(v));
+}
+pub fn run(ui: AppHandle<Model>, rx: Receiver<Command>, tx: Sender<Command>, cfg: Settings) {
+    let directory = settings::clips();
+    run_in(ui, rx, tx, cfg, directory);
+}
+fn run_in(
+    ui: AppHandle<Model>,
+    rx: Receiver<Command>,
+    tx: Sender<Command>,
+    cfg: Settings,
+    output: std::path::PathBuf,
+) {
+    let mut events = Some(windows::Listener::spawn(tx.clone(), cfg.keys));
+    // Queue auto-start only after the listener has reported hotkey and event-hook availability.
+    if (cfg.auto || cfg.on_launch) && !cfg.desktop && cfg.game.is_absolute() {
+        let _ = tx.send(Command::Arm(cfg));
+    }
+    let mut state = Status::default();
+    let mut armed: Option<Settings> = None;
+    let mut session: Option<Session> = None;
+    let mut writer: Option<thread::JoinHandle<()>> = None;
+    let mut previous = Status::default();
+    let preview_queued = Arc::new(AtomicBool::new(false));
+    loop {
+        let cmd = if session.is_some() {
+            match rx.recv_timeout(
+                if ui.is_visible()
+                    && ui.is_minimized() != Some(true)
+                    && !state.target.as_os_str().is_empty()
+                {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(1)
+                },
+            ) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+            }
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        };
+        let mut discover = false;
+        match cmd {
+            Some(Command::Quit) => break,
+            #[cfg(test)]
+            Some(Command::TestHotkey) => events.as_ref().unwrap().test_hotkey(),
+            #[cfg(test)]
+            Some(Command::TestPattern) => {
+                let config = Settings::default();
+                session = Some(Session::start(0, &config));
+                armed = Some(config);
+            }
+            Some(Command::Apply(cfg))
+                if armed
+                    .as_ref()
+                    .is_some_and(|s| session.is_none() || s.compatible(&cfg)) =>
+            {
+                if let Some(s) = &session {
+                    s.resize(&cfg);
+                }
+                discover = session.is_none() && cfg.auto;
+                if session.is_none() && !cfg.auto {
+                    armed = None;
+                } else {
+                    armed = Some(cfg);
+                }
+            }
+            Some(Command::Bind(keys)) => {
+                drop(events.take());
+                events = Some(windows::Listener::spawn(tx.clone(), keys));
+            }
+            Some(Command::Toggle) => ui.update(|m, _| m.shortcut_toggle()),
+            Some(Command::Keys(k, h)) => {
+                [state.key, state.toggle_key] = k;
+                state.hook = h;
+            }
+            Some(Command::Arm(s)) if session.is_none() && armed.is_none() => {
+                armed = Some(s);
+                state.note.clear();
+                state.result.clear();
+                discover = true;
+            }
+            Some(Command::Stop) => {
+                armed = None;
+                session = None;
+                state.note.clear();
+            }
+            Some(Command::Save) => {
+                if !state.saving {
+                    if let Some(s) = &session {
+                        match s.pending_save() {
+                            Ok(finish) => {
+                                state.saving = true;
+                                state.result = "Saving replay…".into();
+                                let done = tx.clone();
+                                let path = armed
+                                    .as_ref()
+                                    .and_then(|a| a.folder.clone())
+                                    .unwrap_or_else(|| output.clone());
+                                let feedback = armed.as_ref().map(|a| (a.sound, a.notify));
+                                let title = if state.target.as_os_str().is_empty() {
+                                    armed.as_ref().map(Settings::name).unwrap_or_default()
+                                } else {
+                                    Settings::game_name(&state.target)
+                                };
+                                writer = Some(thread::spawn(move || {
+                                    let stamp = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_millis();
+                                    let name = format!("{title} - Replay-{stamp}.mp4");
+                                    let snapshot = finish();
+                                    let result = std::fs::create_dir_all(&path)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|_| snapshot.write_mp4(&path.join(&name)));
+                                    if result.is_ok()
+                                        && let Some((sound, notify)) = feedback
+                                    {
+                                        windows::feedback(sound, notify);
+                                    }
+                                    let _ = done.send(Command::Saved(match result {
+                                        Ok(()) => format!("Saved {name}"),
+                                        Err(e) => format!("Save failed: {e}"),
+                                    }));
+                                }));
+                            }
+                            Err(e) => state.result = format!("Save failed: {e}"),
+                        }
+                    } else {
+                        state.result = "Start replay to save a clip.".into();
+                    }
+                }
+            }
+            Some(Command::Saved(text)) => {
+                state.saving = false;
+                state.result = text;
+                if let Some(t) = writer.take() {
+                    let _ = t.join();
+                }
+            }
+            Some(Command::Foreground) => discover = session.is_none() && armed.is_some(),
+            _ => {}
+        }
+        if let (Some(s), Some(cfg)) = (&mut session, &armed) {
+            let target_alive = (cfg!(test) && s.hwnd == 0)
+                || cfg.desktop
+                || windows::still_target(s.hwnd, &state.target);
+            if s.finished() || !target_alive {
+                let success = s.stop();
+                state.note = if success { String::new() } else { s.note() };
+                // Honor a capture stop from Windows even if auto-start is enabled.
+                if !success || !cfg.auto || target_alive {
+                    armed = None;
+                }
+                session = None;
+                discover = armed.is_some();
+            }
+        }
+        if session.is_none() {
+            state.target.clear();
+        }
+        if discover && let Some(s) = &armed {
+            if s.desktop && !s.auto {
+                session = Some(Session::start(usize::MAX, s));
+            } else if let Some((hwnd, game)) = windows::find(s) {
+                state.target = game;
+                session = Some(Session::start(hwnd, s));
+            } else if !s.auto || !state.hook {
+                state.note = "Open the selected game first, then start replay.".into();
+                armed = None;
+            }
+        }
+        state.active = session.is_some();
+        state.waiting = !state.active && armed.is_some();
+        if let Some(s) = &session {
+            state.note = s.note();
+            let visible = ui.is_visible() && ui.is_minimized() != Some(true);
+            // Bound the cross-thread UI queue too, even during a blocking dialog.
+            if (!visible || !preview_queued.load(Ordering::Acquire))
+                && let Some(data) = s.take_preview(visible && !state.target.as_os_str().is_empty())
+            {
+                let target = state.target.clone();
+                preview_queued.store(true, Ordering::Release);
+                let queued = preview_queued.clone();
+                ui.update(move |m, _| {
+                    m.preview(&target, data);
+                    queued.store(false, Ordering::Release);
+                });
+            }
+            if visible || !previous.active {
+                (state.seconds, state.bytes) = s.stats();
+            }
+        } else {
+            state.seconds = 0.;
+            state.bytes = 0;
+        }
+        if (state.note != previous.note && !state.active && !state.note.is_empty())
+            || (state.result != previous.result && state.result.starts_with("Save failed"))
+        {
+            let path = settings::root().join("logs");
+            let file = path.join("errors.log");
+            let _ = std::fs::create_dir_all(&path);
+            if file.metadata().is_ok_and(|v| v.len() > 262144) {
+                let _ = std::fs::rename(&file, path.join("previous.log"));
+            }
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+            {
+                use std::io::Write;
+                let seconds = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let _ = writeln!(
+                    log,
+                    "{seconds} {}",
+                    if state.result.starts_with("Save failed") || state.note.is_empty() {
+                        &state.result
+                    } else {
+                        &state.note
+                    }
+                );
+            }
+        }
+        if previous != state {
+            publish(&ui, &state);
+            previous = state.clone();
+        }
+    }
+    drop(session);
+    if let Some(t) = writer {
+        let _ = t.join();
+    }
+}
+
+#[test]
+#[ignore = "Windows hardware encoder and desktop message queue required"]
+fn two_background_saves() {
+    use std::{fs, time::Instant};
+    let (tx, rx) = mpsc::channel();
+    let app = rune::AppSpec::without_init("Smoke", (1280., 800.), crate::ui::view)
+        .with_state(Model::new(tx.clone(), Settings::default()))
+        .windowless();
+    let ui = app.handle();
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join(format!("target/hidden-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let output = dir.clone();
+    let cmd = tx.clone();
+    let worker = thread::spawn(move || run_in(ui, rx, cmd, Settings::default(), output));
+    tx.send(Command::TestPattern).unwrap();
+    for i in 1..=2 {
+        thread::sleep(Duration::from_secs(3));
+        if i == 2 {
+            tx.send(Command::Apply(Settings {
+                seconds: 15,
+                ..Default::default()
+            }))
+            .unwrap();
+        }
+        tx.send(Command::TestHotkey).unwrap();
+        let start = Instant::now();
+        while fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+            .count()
+            < i
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "timeout waiting for save {i}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    tx.send(Command::Quit).unwrap();
+    worker.join().unwrap();
+    for file in fs::read_dir(dir).unwrap() {
+        let file = file.unwrap().path();
+        eprintln!("{}", file.display());
+        assert!(
+            std::process::Command::new("ffmpeg.exe")
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(file)
+                .args([
+                    "-fps_mode",
+                    "passthrough",
+                    "-enc_time_base",
+                    "demux",
+                    "-f",
+                    "null",
+                    "-"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
