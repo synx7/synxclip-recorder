@@ -45,13 +45,38 @@ pub struct Status {
     pub hook: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayIndicator {
+    Off,
+    Waiting,
+    Starting,
+    Buffering,
+}
+
+impl ReplayIndicator {
+    fn from_session(buffered_seconds: Option<f64>, waiting: bool) -> Self {
+        match buffered_seconds {
+            Some(seconds) if seconds > 0.0 => Self::Buffering,
+            Some(_) => Self::Starting,
+            None if waiting => Self::Waiting,
+            None => Self::Off,
+        }
+    }
+}
+
 fn publish(ui: &AppHandle<Model>, state: &Status) {
     let v = state.clone();
     ui.update(move |m, _| m.receive(v));
 }
-pub fn run(ui: AppHandle<Model>, rx: Receiver<Command>, tx: Sender<Command>, cfg: Settings) {
+pub fn run(
+    ui: AppHandle<Model>,
+    rx: Receiver<Command>,
+    tx: Sender<Command>,
+    cfg: Settings,
+    indicator: impl FnMut(ReplayIndicator),
+) {
     let directory = settings::clips();
-    run_in(ui, rx, tx, cfg, directory);
+    run_in(ui, rx, tx, cfg, directory, indicator);
 }
 fn run_in(
     ui: AppHandle<Model>,
@@ -59,6 +84,7 @@ fn run_in(
     tx: Sender<Command>,
     cfg: Settings,
     output: std::path::PathBuf,
+    mut indicator: impl FnMut(ReplayIndicator),
 ) {
     let mut events = Some(windows::Listener::spawn(tx.clone(), cfg.keys));
     // Queue auto-start only after the listener has reported hotkey and event-hook availability.
@@ -70,6 +96,7 @@ fn run_in(
     let mut session: Option<Session> = None;
     let mut writer: Option<thread::JoinHandle<()>> = None;
     let mut previous = Status::default();
+    let mut last_indicator = ReplayIndicator::Off;
     let preview_queued = Arc::new(AtomicBool::new(false));
     loop {
         let cmd = if session.is_some() {
@@ -226,7 +253,15 @@ fn run_in(
         }
         state.active = session.is_some();
         state.waiting = !state.active && armed.is_some();
-        if let Some(s) = &session {
+        // A session exists before the encoder delivers its first keyframe. Check
+        // the actual buffer on the existing worker cadence, even with no window.
+        let stats = session.as_ref().map(Session::stats);
+        let current = ReplayIndicator::from_session(stats.map(|s| s.0), state.waiting);
+        if current != last_indicator {
+            indicator(current);
+            last_indicator = current;
+        }
+        if let (Some(s), Some(buffer)) = (&session, stats) {
             state.note = s.note();
             let visible = ui.is_visible() && ui.is_minimized() != Some(true);
             // Bound the cross-thread UI queue too, even during a blocking dialog.
@@ -242,7 +277,7 @@ fn run_in(
                 });
             }
             if visible || !previous.active {
-                (state.seconds, state.bytes) = s.stats();
+                (state.seconds, state.bytes) = buffer;
             }
         } else {
             state.seconds = 0.;
@@ -290,6 +325,15 @@ fn run_in(
 }
 
 #[test]
+fn tray_waits_for_buffered_video() {
+    use ReplayIndicator::*;
+    assert_eq!(ReplayIndicator::from_session(None, false), Off);
+    assert_eq!(ReplayIndicator::from_session(None, true), Waiting);
+    assert_eq!(ReplayIndicator::from_session(Some(0.0), false), Starting);
+    assert_eq!(ReplayIndicator::from_session(Some(0.016), false), Buffering);
+}
+
+#[test]
 #[ignore = "Windows hardware encoder and desktop message queue required"]
 fn two_background_saves() {
     use std::{fs, time::Instant};
@@ -304,7 +348,23 @@ fn two_background_saves() {
     fs::create_dir(&dir).unwrap();
     let output = dir.clone();
     let cmd = tx.clone();
-    let worker = thread::spawn(move || run_in(ui, rx, cmd, Settings::default(), output));
+    let (changes, indicators) = mpsc::channel();
+    let tray = rune::Tray::new(
+        rune::TraySpec::new(
+            "local.synxclip.test",
+            "Replay test",
+            ReplayIndicator::Off.icon(),
+        ),
+        |_| {},
+    )
+    .unwrap();
+    let worker = thread::spawn(move || {
+        run_in(ui, rx, cmd, Settings::default(), output, |state| {
+            state.update_tray(&tray);
+            changes.send(state).unwrap();
+        });
+        assert_eq!(tray.host_shown(), Some(true));
+    });
     tx.send(Command::TestPattern).unwrap();
     for i in 1..=2 {
         thread::sleep(Duration::from_secs(3));
@@ -331,8 +391,15 @@ fn two_background_saves() {
             thread::sleep(Duration::from_millis(50));
         }
     }
+    tx.send(Command::Stop).unwrap();
     tx.send(Command::Quit).unwrap();
     worker.join().unwrap();
+    let states: Vec<_> = indicators.into_iter().collect();
+    use ReplayIndicator::{Buffering, Off, Starting};
+    assert!(
+        states == [Starting, Buffering, Off] || states == [Buffering, Off],
+        "{states:?}"
+    );
     for file in fs::read_dir(dir).unwrap() {
         let file = file.unwrap().path();
         eprintln!("{}", file.display());

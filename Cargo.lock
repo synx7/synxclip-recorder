@@ -191,7 +191,7 @@ source = "git+https://github.com/anomalyco/rune?rev=947f29f1830b3cbe9ac3ce450c07
 
 [[package]]
 name = "synxclip"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
  "rune",

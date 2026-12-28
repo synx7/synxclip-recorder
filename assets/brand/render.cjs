@@ -56,6 +56,10 @@ fs.writeFileSync('synxclip-lockup.png',render(lockup,1792));
 fs.writeFileSync('synxclip-icon.png',render(icon,1024));
 fs.writeFileSync('title.rgba',raster(lockup,224,8).data);
 fs.writeFileSync('tray.rgba',raster(icon,32,32).data);
+// A 7px red dot with a dark rim at the standard 16px Windows tray size.
+const recording = svg(1024,1024,mark(512,512,1000)+
+  '<circle cx="752" cy="752" r="254" fill="#151519"/><circle cx="752" cy="752" r="218" fill="#ff283b"/>');
+fs.writeFileSync('tray-recording.rgba',raster(recording,32,32).data);
 // Pack traditional 32-bit DIBs for LoadImageW and a PNG at 256 for Explorer.
 const sizes=[16,20,24,28,32,40,48,64,96,128,256];
 const header=Buffer.alloc(6+sizes.length*16);

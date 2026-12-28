@@ -5,14 +5,50 @@ mod picture;
 mod ui;
 mod windows;
 
-use engine::Command;
+use engine::{Command, ReplayIndicator};
 use rune::{AppSpec, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use std::{sync::mpsc, thread, time::Duration};
 use synxclip::settings::Settings;
 
-fn icon() -> TrayIcon {
-    TrayIcon::rgba(32, 32, include_bytes!("../assets/brand/tray.rgba").to_vec())
+impl ReplayIndicator {
+    fn icon(self) -> TrayIcon {
+        let rgba: &[u8; 32 * 32 * 4] = match self {
+            Self::Buffering => include_bytes!("../assets/brand/tray-recording.rgba"),
+            _ => include_bytes!("../assets/brand/tray.rgba"),
+        };
+        TrayIcon::rgba(32, 32, rgba.to_vec())
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Off => "synxclip — Replay off",
+            Self::Waiting => "synxclip — Waiting for a game",
+            Self::Starting => "synxclip — Starting replay",
+            Self::Buffering => "synxclip — Replay buffer active",
+        }
+    }
+
+    fn update_tray(self, tray: &Tray) {
+        if let Err(error) = tray.set_icon(self.icon()) {
+            eprintln!("Failed to update replay indicator: {error:?}");
+        }
+        tray.set_tooltip(self.tooltip());
+    }
 }
+
+#[test]
+fn only_buffering_has_a_red_tray_badge() {
+    use ReplayIndicator::*;
+    assert_eq!(Off.icon(), Waiting.icon());
+    assert_eq!(Off.icon(), Starting.icon());
+    let active = Buffering.icon();
+    let idle = Off.icon();
+    let center = (23 * 32 + 23) * 4;
+    assert_eq!(&active.rgba[center..center + 4], &[255, 40, 59, 255]);
+    assert_ne!(active, idle);
+    assert_eq!(active.rgba[..15 * 32 * 4], idle.rgba[..15 * 32 * 4]);
+}
+
 fn main() {
     rune::set_app_icon_resource(1);
     let test = std::env::args().any(|a| a == "--check-lifecycle");
@@ -67,15 +103,19 @@ fn main() {
         });
     });
     let handle = app.handle();
-    let menu = TraySpec::new("local.synxclip.recorder", "synxclip", icon())
-        .tooltip("synxclip")
-        .menu(vec![
-            TrayItem::action("open", "Open synxclip"),
-            TrayItem::action("save", "Save clip"),
-            TrayItem::action("stop", "Stop replay"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit"),
-        ]);
+    let menu = TraySpec::new(
+        "local.synxclip.recorder",
+        "synxclip",
+        ReplayIndicator::Off.icon(),
+    )
+    .tooltip(ReplayIndicator::Off.tooltip())
+    .menu(vec![
+        TrayItem::action("open", "Open synxclip"),
+        TrayItem::action("save", "Save clip"),
+        TrayItem::action("stop", "Stop replay"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]);
     let actions = tx.clone();
     let tray = Tray::new(menu, move |event| match event {
         TrayEvent::Activate { .. } => handle.open(),
@@ -118,10 +158,16 @@ fn main() {
         })
     } else {
         let tx = tx.clone();
-        thread::spawn(move || engine::run(handle, rx, tx, cfg))
+        let tray = tray.ok();
+        thread::spawn(move || {
+            engine::run(handle, rx, tx, cfg, |state| {
+                if let Some(tray) = &tray {
+                    state.update_tray(tray);
+                }
+            })
+        })
     };
     app.run();
     let _ = tx.send(Command::Quit);
     let _ = worker.join();
-    drop(tray);
 }
