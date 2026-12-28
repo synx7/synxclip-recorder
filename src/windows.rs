@@ -139,9 +139,7 @@ pub fn find(cfg: &synxclip::settings::Settings) -> Option<(usize, PathBuf)> {
         .into_iter()
         .find(|(_, p)| cfg.enabled_games().any(|g| same_path(g, p)))
 }
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-}
+pub use synxclip::settings::same_game as same_path;
 pub fn minimized(hwnd: usize) -> bool {
     hwnd != 0 && hwnd != usize::MAX && unsafe { IsIconic(hwnd as HWND) != 0 }
 }

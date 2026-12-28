@@ -78,6 +78,9 @@ pub struct Settings {
     pub audio: i32,
     pub startup_tray: bool,
     pub auto: bool,
+    // Unlike an empty game list, a deliberate global opt-out survives discovery.
+    #[serde(default)]
+    pub manual_start: bool,
     #[serde(default)]
     pub hide_idle_preview: bool,
     #[serde(default)]
@@ -113,6 +116,7 @@ impl Default for Settings {
             audio: 1,
             startup_tray: false,
             auto: false,
+            manual_start: false,
             hide_idle_preview: false,
             gains: [0; 2],
             folder: None,
@@ -124,6 +128,15 @@ impl Default for Settings {
             keys: shortcuts(),
         }
     }
+}
+
+pub fn same_game(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || a.components()
+            .map(|c| c.as_os_str())
+            .zip(b.components().map(|c| c.as_os_str()))
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+            && a.components().count() == b.components().count()
 }
 
 impl Settings {
@@ -167,10 +180,20 @@ impl Settings {
             {
                 return s;
             }
-            return Self::default();
+            return Self {
+                manual_start: true,
+                ..Self::default()
+            };
+        }
+        if bytes.is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+            return Self {
+                manual_start: true,
+                ..Self::default()
+            };
         }
         let mut s = Self::default();
-        // Only suggest a previously selected game. Never import consent to record.
+        // The previous profile can suggest a game. Only detected installs
+        // or games chosen here are eligible for automatic replay.
         let old = env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_default()
@@ -219,6 +242,23 @@ impl Settings {
         ((self.kbps as usize + 160) * 125 * (self.seconds as usize + 3) * 3 / 2)
             .clamp(16 << 20, 384 << 20)
     }
+    pub fn include_detected<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+        let mut changed = false;
+        for path in paths {
+            if !path.is_absolute() || self.disabled_games.iter().any(|g| same_game(g, path)) {
+                continue;
+            }
+            if !self.enabled_games().any(|g| same_game(g, path)) {
+                self.set_game(path.clone(), true);
+                changed = true;
+            }
+            if !self.auto && !self.manual_start && !self.desktop && !self.on_launch {
+                self.auto = true;
+                changed = true;
+            }
+        }
+        changed
+    }
     pub fn preview_allowed(&self) -> bool {
         !self.hide_idle_preview && !self.desktop && self.game.is_absolute()
     }
@@ -234,16 +274,16 @@ impl Settings {
         if !path.is_absolute() {
             return;
         }
-        self.disabled_games.retain(|p| p != &path);
-        self.other_games.retain(|p| p != &path);
+        self.disabled_games.retain(|p| !same_game(p, &path));
+        self.other_games.retain(|p| !same_game(p, &path));
         if enabled {
             if self.game.as_os_str().is_empty() {
                 self.game = path;
-            } else if self.game != path {
+            } else if !same_game(&self.game, &path) {
                 self.other_games.push(path);
             }
         } else {
-            if self.game == path {
+            if same_game(&self.game, &path) {
                 self.game = if self.other_games.is_empty() {
                     PathBuf::new()
                 } else {
@@ -319,6 +359,56 @@ mod tests {
             s,
             serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap()
         );
+    }
+    #[test]
+    fn discovered_games_default_on_and_respect_exclusions() {
+        let games = [
+            PathBuf::from(r"C:\Games\One.exe"),
+            PathBuf::from(r"D:\Games\Two.exe"),
+            PathBuf::from(r"C:\Games\Three.exe"),
+        ];
+        let mut cfg = Settings::default();
+        assert!(cfg.include_detected(&games));
+        assert!(cfg.valid() && cfg.auto);
+        assert_eq!(cfg.enabled_games().count(), 3);
+        assert!(cfg.disabled_games.is_empty());
+        cfg.set_game(games[0].clone(), false);
+        let mut saved: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(!saved.include_detected(&games));
+        assert!(!saved.include_detected([&PathBuf::from("c:/GAMES/ONE.exe")]));
+        assert_eq!(saved.enabled_games().count(), 2);
+        saved.set_game(games[1].clone(), false);
+        saved.set_game(games[2].clone(), false);
+        assert!(!saved.include_detected(&games));
+        assert!(!saved.auto);
+        let next = PathBuf::from(r"C:\Games\New.exe");
+        assert!(saved.include_detected([&next]));
+        assert!(saved.auto);
+        assert_eq!(saved.enabled_games().collect::<Vec<_>>(), [&next]);
+        assert_eq!(saved.disabled_games, games);
+    }
+    #[test]
+    fn discovery_respects_global_capture_preferences() {
+        for mut cfg in [
+            Settings {
+                desktop: true,
+                ..Default::default()
+            },
+            Settings {
+                manual_start: true,
+                ..Default::default()
+            },
+            Settings {
+                on_launch: true,
+                game: PathBuf::from(r"C:\Games\One.exe"),
+                ..Default::default()
+            },
+        ] {
+            assert!(cfg.include_detected([&PathBuf::from(r"C:\Games\Two.exe")]));
+            assert!(cfg.valid() && !cfg.auto);
+            assert!(cfg.disabled_games.is_empty());
+        }
     }
     #[test]
     fn previous_profile_keeps_custom_values() {

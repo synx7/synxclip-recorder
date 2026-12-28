@@ -57,7 +57,10 @@ fn main() {
     let cfg = if test {
         Settings::default()
     } else {
-        Settings::load()
+        let mut cfg = Settings::load();
+        let installed = catalog::scan(false);
+        cfg.include_detected(installed.iter().map(|g| &g.path));
+        cfg
     };
     let mut spec = AppSpec::without_init("synxclip", (1280., 800.), ui::view);
     spec.poll = Some(ui::poll);

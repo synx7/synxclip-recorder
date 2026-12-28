@@ -1,4 +1,4 @@
-//! Installed games are suggestions only. A launcher entry never arms capture.
+//! Discover installed games. Startup only needs paths, including when started in the tray.
 use crate::windows;
 use serde_json::Value;
 use std::{
@@ -34,7 +34,7 @@ fn installations(input: &str) -> Vec<Value> {
         .collect()
 }
 
-fn epic(root: &Path, games: &mut Vec<Game>) {
+fn epic(root: &Path, games: &mut Vec<Game>, artwork: bool) {
     let Some(entries) = read(&root.join("installations.jsonl")) else {
         return;
     };
@@ -56,7 +56,10 @@ fn epic(root: &Path, games: &mut Vec<Game>) {
                 base.join("FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe")
             }
             Some("Sugar") => base.join("Binaries/Win64/RocketLeague.exe"),
-            _ if launch.to_ascii_lowercase().ends_with(".exe")
+            _ if item["categories"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag["path"] == "games"))
+                && launch.to_ascii_lowercase().ends_with(".exe")
                 && Path::new(launch)
                     .components()
                     .all(|c| matches!(c, std::path::Component::Normal(_))) =>
@@ -68,8 +71,9 @@ fn epic(root: &Path, games: &mut Vec<Game>) {
         if !path.is_file() {
             continue;
         }
-        let art = item["keyImages"]
-            .as_array()
+        let art = artwork
+            .then(|| &item["keyImages"])
+            .and_then(|v| v.as_array())
             .and_then(|keys| {
                 ["DieselGameBox", "DieselGameBoxTall", "Featured"]
                     .iter()
@@ -90,7 +94,7 @@ fn epic(root: &Path, games: &mut Vec<Game>) {
                 ]
                 .map(|p| base.join(p)),
             )
-            .filter(|f| f.is_file())
+            .filter(|f| artwork && f.is_file())
             .find_map(|p| windows::cover(&p));
         let name = item["title"]
             .as_str()
@@ -110,7 +114,7 @@ fn fields(text: &str) -> impl Iterator<Item = (&str, &str)> {
         Some((parts.nth(1)?, parts.nth(1)?))
     })
 }
-fn steam(root: &Path, games: &mut Vec<Game>) {
+fn steam(root: &Path, games: &mut Vec<Game>, artwork: bool) {
     let folders = read(&root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
     let mut libraries = vec![root.to_owned()];
     for (_, value) in fields(&folders).filter(|(k, _)| *k == "path") {
@@ -158,6 +162,7 @@ fn steam(root: &Path, games: &mut Vec<Game>) {
             let cache = root.join("appcache/librarycache").join(id);
             let art = ["header.jpg", "library_hero.jpg", "library_600x900.jpg"]
                 .iter()
+                .filter(|_| artwork)
                 .find_map(|f| windows::cover(&cache.join(f)));
             games.push(Game {
                 path,
@@ -168,13 +173,17 @@ fn steam(root: &Path, games: &mut Vec<Game>) {
         }
     }
 }
-pub fn scan() -> Vec<Game> {
+pub fn scan(artwork: bool) -> Vec<Game> {
     let mut games = Vec::new();
     if let Some(root) = env::var_os("LOCALAPPDATA") {
-        epic(&PathBuf::from(root).join("com.epicgames.eglv2"), &mut games);
+        epic(
+            &PathBuf::from(root).join("com.epicgames.eglv2"),
+            &mut games,
+            artwork,
+        );
     }
     if let Some(root) = env::var_os("ProgramFiles(x86)") {
-        steam(&PathBuf::from(root).join("Steam"), &mut games);
+        steam(&PathBuf::from(root).join("Steam"), &mut games, artwork);
     }
     games.sort_by_key(|game| game.name.to_lowercase());
     games

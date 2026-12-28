@@ -413,6 +413,7 @@ fn set_auto(s: &mut Model, on: bool) {
         s.message = "Choose a game first. Full desktop starts manually.".into();
         return;
     }
+    s.draft.manual_start = !on;
     s.draft.auto = on;
     if on {
         s.draft.on_launch = false;

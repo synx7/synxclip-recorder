@@ -75,10 +75,22 @@ impl Model {
         self.catalog_request += 1;
         let id = self.catalog_request;
         std::thread::spawn(move || {
-            let games = crate::catalog::scan();
+            let games = crate::catalog::scan(true);
             handle.update(move |m, _| {
                 if m.catalog_request == id && m.handle.as_ref().is_some_and(|h| h.is_visible()) {
+                    // Merge into both copies without committing unrelated draft edits.
+                    let start = !m.applied.auto;
+                    let added = m.applied.include_detected(games.iter().map(|g| &g.path));
+                    m.draft.include_detected(games.iter().map(|g| &g.path));
                     m.catalog = games;
+                    if added {
+                        m.update_preview();
+                        if m.busy() {
+                            let _ = m.tx.send(Command::Apply(m.applied.clone()));
+                        } else if start && m.applied.auto {
+                            let _ = m.tx.send(Command::Arm(m.applied.clone()));
+                        }
+                    }
                 }
             });
         });
@@ -282,6 +294,9 @@ fn top(s: &Model, w: f32) -> El {
                         s.library.pause();
                     }
                     s.page = i;
+                    if i == 1 {
+                        s.load_catalog();
+                    }
                     if i == 2 {
                         s.resume_settings(tx);
                     }
@@ -613,15 +628,19 @@ fn picker(s: &Model) -> El {
             false,
             17.,
             move |s, _| {
-                if !s.draft.games().any(|g| g == &path) {
-                    if s.draft.game.as_os_str().is_empty() {
-                        s.draft.game = path.clone();
-                    } else {
-                        s.draft.disabled_games.push(path.clone());
-                    }
-                }
                 s.picker.clear();
-                s.changed();
+                if s.applied.desktop && s.busy() {
+                    s.message = "Stop desktop replay before switching to a game.".into();
+                    return;
+                }
+                s.draft.desktop = false;
+                s.draft.set_game(path.clone(), true);
+                s.draft.auto = !s.draft.manual_start && !s.draft.on_launch;
+                if !s.busy() && !s.applied.auto && s.draft.auto {
+                    s.toggle()
+                } else {
+                    s.changed()
+                }
             },
         ));
     }
@@ -682,7 +701,11 @@ fn games(s: &Model, w: f32, h: f32) -> El {
         } else {
             cover = cover.child(display(&name.chars().take(1).collect::<String>(), 34., DIM));
         }
-        let on = s.busy() && !s.applied.desktop && s.applied.enabled_games().any(|p| p == path);
+        // The per-game rule is independent of the global replay status.
+        let on = s
+            .applied
+            .enabled_games()
+            .any(|p| windows::same_path(p, path));
         let path = path.clone();
         let mut details = vec![];
         if thumbnail.is_some() || active || entry.is_none() {
@@ -723,23 +746,10 @@ fn games(s: &Model, w: f32, h: f32) -> El {
                         return;
                     }
                     let recording = windows::same_path(&s.status.target, &path);
-                    if !s.busy() && !on {
-                        let others: Vec<_> = s
-                            .draft
-                            .enabled_games()
-                            .filter(|p| **p != path)
-                            .cloned()
-                            .collect();
-                        if !s.draft.auto {
-                            for other in others {
-                                s.draft.set_game(other, false);
-                            }
-                        }
-                    }
                     s.draft.desktop = false;
                     s.draft.set_game(path.clone(), !on);
-                    s.draft.auto = s.draft.game.is_absolute();
-                    s.draft.on_launch = false;
+                    s.draft.auto =
+                        s.draft.game.is_absolute() && !s.draft.manual_start && !s.draft.on_launch;
                     if recording {
                         let _ = s.tx.send(Command::Stop);
                         if let Err(e) = s.draft.save() {
@@ -750,7 +760,7 @@ fn games(s: &Model, w: f32, h: f32) -> El {
                         if s.applied.auto {
                             let _ = s.tx.send(Command::Arm(s.applied.clone()));
                         }
-                    } else if !s.busy() && !on {
+                    } else if !s.busy() && !on && !s.applied.auto && s.draft.auto {
                         s.toggle()
                     } else {
                         s.changed()
@@ -769,11 +779,7 @@ fn games(s: &Model, w: f32, h: f32) -> El {
             )),
     );
     if s.draft.disabled_games.is_empty() {
-        list = list.child(txt(
-            "None yet. Only games you enable can start replay.",
-            14.,
-            DIM,
-        ));
+        list = list.child(txt("None yet. Detected games record by default.", 14., DIM));
     }
     for p in &s.draft.disabled_games {
         list = list.child(txt(&Settings::game_name(p), 14., GREY));
