@@ -573,11 +573,13 @@ fn sequential_and_overlapping_background_saves() {
     for i in 1..=2 {
         thread::sleep(Duration::from_secs(3));
         if i == 2 {
-            tx.send(Command::Apply(Settings {
+            let mut cfg = Settings {
                 seconds: 15,
                 ..Default::default()
-            }))
-            .unwrap();
+            };
+            cfg.select_save_mode(true);
+            tx.send(Command::Bind(cfg.keys)).unwrap();
+            tx.send(Command::Apply(cfg)).unwrap();
         }
         tx.send(Command::TestHotkey).unwrap();
         if i == 2 {

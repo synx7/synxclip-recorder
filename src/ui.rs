@@ -211,7 +211,7 @@ impl Model {
         }
         match self.draft.save() {
             Ok(()) => {
-                self.commit();
+                self.commit(self.draft.clone());
                 self.message.clear();
                 if self.busy() {
                     let _ = self.tx.send(Command::Apply(self.applied.clone()));
@@ -220,8 +220,8 @@ impl Model {
             Err(e) => self.message = e.to_string(),
         }
     }
-    fn commit(&mut self) {
-        let old = std::mem::replace(&mut self.applied, self.draft.clone());
+    fn commit(&mut self, saved: Settings) {
+        let old = std::mem::replace(&mut self.applied, saved);
         if old.game != self.applied.game
             || old.other_games != self.applied.other_games
             || old.desktop != self.applied.desktop
@@ -256,7 +256,7 @@ impl Model {
             if self.applied != self.draft {
                 match self.draft.save() {
                     Ok(()) => {
-                        self.commit();
+                        self.commit(self.draft.clone());
                         self.message.clear()
                     }
                     Err(e) => self.message = e.to_string(),
@@ -803,7 +803,7 @@ fn games(s: &Model, w: f32, h: f32) -> El {
                             s.message = e.to_string();
                             return;
                         }
-                        s.commit();
+                        s.commit(s.draft.clone());
                         if s.applied.auto {
                             let _ = s.tx.send(Command::Arm(s.applied.clone()));
                         }

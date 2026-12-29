@@ -35,6 +35,9 @@ pub struct Shortcut {
     pub vk: u32,
 }
 impl Shortcut {
+    pub fn single(self) -> bool {
+        self.mods == 0
+    }
     pub fn valid(self) -> bool {
         self.mods <= 7
             && ((112..=135).contains(&self.vk)
@@ -103,6 +106,9 @@ pub struct Settings {
     pub on_launch: bool,
     #[serde(default = "shortcuts")]
     pub keys: [Shortcut; 2],
+    // keys[0] stays authoritative for existing profiles and the Windows listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_save_key: Option<Shortcut>,
 }
 
 impl Default for Settings {
@@ -132,6 +138,7 @@ impl Default for Settings {
             recycle: false,
             on_launch: false,
             keys: shortcuts(),
+            alternate_save_key: None,
         }
     }
 }
@@ -146,6 +153,21 @@ pub fn same_game(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 impl Settings {
+    pub fn select_save_mode(&mut self, single: bool) {
+        if self.keys[0].single() == single {
+            return;
+        }
+        let mods = if single { 0 } else { 1 };
+        let mut next = self
+            .alternate_save_key
+            .filter(|k| k.single() == single && k.valid() && *k != self.keys[1])
+            .unwrap_or(Shortcut { mods, vk: 121 });
+        if next == self.keys[1] {
+            next.vk = 119; // F8 when the replay toggle already owns F10.
+        }
+        self.alternate_save_key = Some(std::mem::replace(&mut self.keys[0], next));
+    }
+
     pub fn directory(&self) -> PathBuf {
         self.folder.clone().unwrap_or_else(clips)
     }
@@ -335,6 +357,51 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_modes_keep_existing_shortcuts_and_remember_both_after_reload() {
+        let mut s = Settings::default();
+        assert_eq!(s.keys.map(Shortcut::label), ["Alt F10", "Alt F9"]);
+        for existing in [Shortcut { mods: 0, vk: 117 }, Shortcut { mods: 2, vk: 75 }] {
+            s.keys[0] = existing;
+            s.alternate_save_key = None;
+            let old = serde_json::to_string(&s).unwrap();
+            assert!(!old.contains("alternate_save_key"));
+            s = serde_json::from_str(&old).unwrap();
+            s.select_save_mode(existing.single());
+            assert_eq!(s.keys[0], existing);
+            s.select_save_mode(!existing.single());
+            assert_eq!(
+                s.keys[0].label(),
+                if existing.single() { "Alt F10" } else { "F10" }
+            );
+            let other = Shortcut {
+                mods: u32::from(existing.single()),
+                vk: 119,
+            };
+            s.keys[0] = other;
+            s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            s.select_save_mode(existing.single());
+            assert_eq!(s.keys[0], existing);
+            s.select_save_mode(!existing.single());
+            assert_eq!(s.keys[0], other);
+            assert_eq!(s.keys[1].label(), "Alt F9");
+            assert!(s.valid());
+        }
+    }
+    #[test]
+    fn save_mode_skips_invalid_or_conflicting_alternates() {
+        let mut s = Settings::default();
+        s.keys[1] = Shortcut { mods: 0, vk: 121 };
+        s.select_save_mode(true);
+        assert_eq!(s.keys[0].label(), "F8");
+        s.keys[1] = shortcuts()[0];
+        s.select_save_mode(false);
+        assert_eq!(s.keys[0].label(), "Alt F8");
+        s.alternate_save_key = Some(Shortcut { mods: 0, vk: 65 });
+        s.select_save_mode(true);
+        assert_eq!(s.keys[0].label(), "F10");
+        assert!(s.valid());
+    }
     #[test]
     fn rebrand_preserves_existing_library() {
         let dir = env::temp_dir().join(format!("synxclip-library-{}", std::process::id()));

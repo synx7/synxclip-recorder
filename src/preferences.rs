@@ -8,9 +8,9 @@ const SECTIONS: [(&str, f32); 7] = [
     ("Replay", 1333.),
     ("Audio", 1713.),
     ("Keys", 2025.),
-    ("Games", 2177.),
-    ("Storage", 2361.),
-    ("App", 2693.),
+    ("Games", 2257.),
+    ("Storage", 2441.),
+    ("App", 2773.),
 ];
 const TOP: f32 = 43.;
 const TRACK: f32 = 920.;
@@ -24,6 +24,7 @@ const QUALITY: [(&str, i32); 4] = [
 pub(super) struct State {
     pub active: usize,
     pub edit: Option<Edit>,
+    key_error: Option<&'static str>,
     space: Option<(u64, u64)>,
     microphone: String,
     startup: bool,
@@ -161,6 +162,24 @@ fn apply_number(s: &mut Model) {
     s.prefs.edit = None;
     s.changed()
 }
+// A hotkey can change mid-replay even if encoder edits must wait until Stop.
+fn update_keys(s: &mut Model, edit: impl FnOnce(&mut Settings)) {
+    s.prefs.edit = None;
+    s.prefs.key_error = None;
+    let mut saved = s.applied.clone();
+    edit(&mut saved);
+    if saved.keys == s.applied.keys {
+        return;
+    }
+    if let Err(error) = saved.save() {
+        s.message = error.to_string();
+        return;
+    }
+    s.draft.keys = saved.keys;
+    s.draft.alternate_save_key = saved.alternate_save_key;
+    s.commit(saved);
+}
+
 pub fn on_key(s: &mut Model, e: &KeyEvent, _: &mut Tx) -> bool {
     if s.page != 2 {
         return false;
@@ -175,21 +194,30 @@ pub fn on_key(s: &mut Model, e: &KeyEvent, _: &mut Tx) -> bool {
     if let Edit::Key(i) = edit {
         let vk = match &e.key {
             Key::Function(n) => 111 + u32::from(*n),
-            Key::Command(ch) => ch.to_ascii_uppercase() as u32,
-            Key::Text(t) if t.len() == 1 => t.as_bytes()[0].to_ascii_uppercase() as u32,
-            _ => return true,
+            Key::Command(ch) if ch.is_ascii_alphanumeric() => ch.to_ascii_uppercase() as u32,
+            Key::Text(t) if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() => {
+                t.as_bytes()[0].to_ascii_uppercase() as u32
+            }
+            Key::Modifier { .. } => return true,
+            _ => 0,
         };
         let key = Shortcut {
             mods: e.mods.alt as u32 + 2 * e.mods.ctrl as u32 + 4 * e.mods.shift as u32,
             vk,
         };
-        if !key.valid() || s.draft.keys[1 - i] == key || e.mods.logo {
-            s.message = "Use a different function key or Ctrl / Alt with a letter or digit".into();
+        if e.mods.logo || !key.valid() || (i == 0 && key.single() != s.draft.keys[0].single()) {
+            s.prefs.key_error = Some(match (i, s.draft.keys[0].single()) {
+                (0, true) => "Use a function key by itself, such as F10.",
+                (0, false) => "Use a combination such as Alt+F10 or Ctrl+K.",
+                _ => "Use a function key or a combination such as Alt+F9.",
+            });
             return true;
         }
-        s.draft.keys[i] = key;
-        s.prefs.edit = None;
-        s.changed();
+        if s.draft.keys[1 - i] == key {
+            s.prefs.key_error = Some("That shortcut is assigned to the other action.");
+            return true;
+        }
+        update_keys(s, |saved| saved.keys[i] = key);
     } else {
         match &e.key {
             Key::Text(t)
@@ -490,12 +518,37 @@ fn audio(s: &Model) -> El {
     panel
 }
 fn keys(s: &Model) -> El {
-    let mut panel = el();
+    let single = s.draft.keys[0].single();
+    let mut modes = row()
+        .absolute(0., 37.)
+        .gap(4.)
+        .radius(10.)
+        .fill(c("#171717"))
+        .h(44.)
+        .center_y()
+        .px(4.);
+    for (name, value) in [("Key combination", false), ("Single key", true)] {
+        let selected = single == value;
+        modes = modes.child(
+            press(name, name, move |s, _| {
+                update_keys(s, |saved| saved.select_save_mode(value));
+            })
+            .role("radio")
+            .checked(selected)
+            .h(36.)
+            .px(16.)
+            .radius(7.)
+            .fill(c(if selected { WHITE } else { "#171717" }))
+            .child(txt(name, 16., if selected { BG } else { "#bcbcbc" })),
+        );
+    }
+    let mut panel = el().child(modes);
     for (i, title) in ["Save replay", "Start or stop recording"]
         .into_iter()
         .enumerate()
     {
-        let x = 400. * i as f32;
+        let x = 460. * i as f32;
+        let y = if i == 0 { 97. } else { 37. };
         let actual = if i == 0 {
             &s.status.key
         } else {
@@ -504,13 +557,19 @@ fn keys(s: &Model) -> El {
         let configured = s.draft.keys[i].label();
         let recording = s.prefs.edit == Some(Edit::Key(i));
         let mut line = press(title, title, move |s, _| {
+            s.prefs.key_error = None;
             s.prefs.edit = if recording { None } else { Some(Edit::Key(i)) }
         })
-        .absolute(x, 37.)
+        .absolute(x, y)
         .h(64.)
         .gap(16.);
         if recording {
-            line = line.child(txt("Press a shortcut  ·  Esc to cancel", 18., WHITE))
+            let prompt = match (i, single) {
+                (0, true) => "Press a function key",
+                (0, false) => "Press a key combination",
+                _ => "Press a shortcut",
+            };
+            line = line.child(txt(&format!("{prompt}  ·  Esc to cancel"), 18., WHITE))
         } else {
             let parts: Vec<_> = configured.split_whitespace().collect();
             let compact = parts.len() > 2;
@@ -533,14 +592,25 @@ fn keys(s: &Model) -> El {
             }
         }
         panel = panel.child(label(title, x, 10.)).child(line);
-        if actual != &configured && !recording {
+        if recording {
+            if let Some(error) = s.prefs.key_error {
+                panel = panel.child(txt(error, 14., "#ff604a").absolute(x, y + 76.));
+            }
+        } else if actual != &configured {
             let shortcut = configured.replace(' ', "+");
             let msg = if actual.is_empty() {
                 format!("{shortcut} is unavailable")
             } else {
                 format!("{shortcut} is in use. Using {}", actual.replace(' ', "+"))
             };
-            panel = panel.child(txt(&msg, 12., "#ff402c").absolute(x, 114.));
+            panel = panel.child(txt(&msg, 14., "#ff604a").absolute(x, y + 76.));
+        } else {
+            let hint = match (i, single) {
+                (0, true) => "Click to choose a function key (F1–F24).",
+                (0, false) => "Click to change the combination. Default is Alt+F10.",
+                _ => "Click to change the shortcut.",
+            };
+            panel = panel.child(label(hint, x, y + 76.));
         }
     }
     panel
@@ -947,6 +1017,81 @@ mod tests {
             frame(&mut rt);
         }
         rt
+    }
+    #[test]
+    fn save_key_controls_rebind_without_committing_encoder_edits() {
+        // Run the real save/load path without touching the user's profile or
+        // mutating process-wide environment variables in a multi-threaded test.
+        use std::{env, fs, process};
+        const PROFILE: &str = "SYNXCLIP_KEYS_TEST_PROFILE";
+        if env::var_os(PROFILE).is_none() {
+            let dir = env::temp_dir().join(format!("synxclip-keys-{}", process::id()));
+            fs::create_dir(&dir).unwrap();
+            let result = process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROFILE, &dir)
+                .env("LOCALAPPDATA", &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(env::var_os(PROFILE), env::var_os("LOCALAPPDATA"));
+        fn click(rt: &mut Runtime<Model>, name: &str) {
+            let (x, y) = rt.find(name).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..8 {
+                frame(rt);
+            }
+        }
+        for (w, h) in [(940., 626.), (1280., 800.)] {
+            let mut rt = settings_window(w, h);
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.state.tx = tx;
+            rt.state.status.active = true;
+            rt.state.draft.fps = 120;
+            click(&mut rt, "nav-Keys");
+            click(&mut rt, "Single key");
+            assert_eq!(rt.state.applied.keys[0].label(), "F10");
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::Bind(keys)) if keys == rt.state.applied.keys)
+            );
+            click(&mut rt, "Save replay");
+            let mut alt = KeyEvent::from(Key::Function(9));
+            alt.mods.alt = true;
+            for invalid in [alt.clone(), KeyEvent::from(Key::Text("a".into()))] {
+                assert!(on_key(&mut rt.state, &invalid, &mut Tx::default()));
+                assert!(rt.state.prefs.key_error.is_some());
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(on_key(
+                &mut rt.state,
+                &Key::Function(6).into(),
+                &mut Tx::default()
+            ));
+            assert_eq!(Settings::load().keys[0].label(), "F6");
+            click(&mut rt, "Key combination");
+            assert_eq!(rt.state.applied.keys[0].label(), "Alt F10");
+            click(&mut rt, "Save replay");
+            for invalid in [alt, Key::Function(7).into()] {
+                assert!(on_key(&mut rt.state, &invalid, &mut Tx::default()));
+                assert!(rt.state.prefs.key_error.is_some());
+            }
+            assert!(on_key(
+                &mut rt.state,
+                &Key::Escape.into(),
+                &mut Tx::default()
+            ));
+            assert!(rt.state.prefs.edit.is_none());
+            click(&mut rt, "Single key");
+            let saved = Settings::load();
+            assert_eq!(saved.keys.map(Shortcut::label), ["F6", "Alt F9"]);
+            assert_eq!(saved.fps, 60);
+            assert_eq!(rt.state.draft.fps, 120);
+            assert!(rx.try_iter().all(|cmd| matches!(cmd, Command::Bind(_))));
+        }
     }
     #[test]
     fn every_anchor_uses_the_same_scroll_viewport() {
