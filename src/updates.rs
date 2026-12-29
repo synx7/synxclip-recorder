@@ -1,7 +1,7 @@
 //! Only install builds signed with the embedded release key. Never follow URLs supplied in release metadata,
 //! pass secrets on the command line, or run the downloaded program here.
 mod http;
-mod install;
+pub(crate) mod install;
 use http::api;
 
 use crate::ui::Model;

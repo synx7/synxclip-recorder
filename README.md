@@ -1,12 +1,50 @@
 # synxclip for Windows
 
-Record game replays, save the last few seconds with a hotkey, and trim clips in the built-in player.
+Save the last 30 seconds of gameplay with **Alt+F10**. Pick a game once, leave synxclip in the tray, then watch and trim your replays in Moments.
 
-[Download synxclip.exe for Windows x64](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip.exe) · [Release notes and checksums](https://github.com/synx7/synxclip-recorder/releases/latest)
+**[Download synxclip Setup for Windows x64](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip-Setup.exe)** &nbsp; / &nbsp; [Standalone EXE](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip.exe) &nbsp; / &nbsp; [Release notes and checksums](https://github.com/synx7/synxclip-recorder/releases/latest)
 
-Run the standalone executable directly. Official builds from v0.1.9 use a self-signed Windows certificate. Windows may show an unknown-publisher warning. You do not need to install or trust a certificate. Recording requires a compatible hardware H.264 encoder. For library thumbnails and trimming, make sure `ffmpeg.exe` and `ffprobe.exe` are on your PATH.
+## 58% less RAM than OBS Replay Buffer in our 1080p test
 
-Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. The optional updater uses Windows HTTPS to read public GitHub releases. The recorder has no telemetry or account requirement. On first launch, synxclip registers itself to start in the system tray at Windows sign-in for that user. Launching the EXE again reopens the existing recorder in the same Windows session. Turn it off under Settings > App > Start with Windows.
+With a 30-second replay running in the tray, synxclip used **116.1 MiB** of RAM versus **278.0 MiB** for OBS. That's a **161.9 MiB** difference in working set. synxclip also used **72% less CPU time** on our test PC.
+
+![Two bar charts comparing synxclip and OBS Replay Buffer. Working set was 116.1 vs 278.0 MiB. CPU time was 21.1 vs 75.7 milliseconds per second.](docs/replay-buffer.svg)
+
+**The tradeoff** was saved frame rate. Both targeted 60 fps. The median frame rate across saved files was **55.9 fps** in synxclip and **60.0 fps** in OBS. This test measures recorder overhead. It cannot tell you how many FPS you will get in a game or how fast a clip saves.
+
+We ran each app three times on an i9-14900KS and RTX 3070 with a moving test pattern, hardware H.264 and a 12 Mbps target. We used an isolated synxclip v0.1.10 build and OBS Studio 33.0.1 with preview disabled. Neither captured live audio. OBS encoded a silent AAC track.
+
+[See all six runs and test settings](docs/benchmark.md) &nbsp; / &nbsp; [Download the measurements](docs/replay-runs.csv)
+
+### Why choose synxclip for game replays?
+
+- **Automatic game detection.** Enable a game once. Replay starts when its window appears and stops when the game closes. The red tray badge tells you when footage is buffering.
+- **A small background workload.** The GPU handles video scaling and H.264 encoding. The replay buffer keeps compressed packets in memory. In the tray, synxclip skips live previews and thumbnail rendering.
+- **One key from gameplay to a saved clip.** Keep Alt+F10 or choose a single function key. A second press can save another moment while the first file is still writing.
+- **Review and trim in one place.** Open Moments, pick a clip, and set your in and out points. Quick cuts copy the encoded video. Exact cuts re-encode for frame precision.
+
+For streaming, multiple scenes, webcam overlays or audio mixing, [OBS Studio](https://obsproject.com/) offers more control. The comparison above covers replay buffering with one window.
+
+## Install in three steps
+
+Run **synxclip-Setup.exe**. It installs for your Windows account, adds a Start menu shortcut and registers under **Settings > Apps > Installed apps**. Existing profiles keep their settings and skip the wizard.
+
+1. Choose **Game only** or **Full desktop**. Desktop recording requires a manual start.
+2. Pick the resolution and frame rate. The default is native at 60 fps.
+3. Choose Windows startup and close behavior, then select **Start synxclip**.
+
+<details>
+<summary>Preview the first setup screen</summary>
+
+![synxclip setup with Game only selected and a diagram of what appears in the replay](docs/setup.png)
+
+</details>
+
+The [standalone EXE](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip.exe) runs in place. Both downloads use the same signed executable. Keep the setup filename to install it. To uninstall, quit from the tray and use Installed apps. Your clips, settings and separate downloads stay on disk.
+
+Official builds from v0.1.9 use a self-signed Windows certificate. Windows may show an unknown-publisher warning. You do not need to install or trust a certificate. Recording requires a compatible hardware H.264 encoder. For library thumbnails and trimming, make sure `ffmpeg.exe` and `ffprobe.exe` are on your PATH.
+
+synxclip is an independent Rust and C++ implementation of the Clip 1.0.1 replay workflow. It has no telemetry or account requirement. Optional updates use Windows HTTPS to download public GitHub releases.
 
 ## Game capture border
 
@@ -14,7 +52,7 @@ Under **Settings > Games**, turn on **Hide game capture border** to request a bo
 
 ## First use
 
-1. Open synxclip.exe. The original Clip can keep running, but may own Alt+F10 or record the same game.
+1. Open synxclip. The original Clip can keep running, but may own Alt+F10 or record the same game.
 2. Open Games. synxclip suggests the first enabled game in the old Clip profile, if available. It also checks local Epic Games Launcher v2 and Steam libraries for recognized installations. Artwork comes from local launcher caches or game splash screens. Detected games have replay enabled by default. Switch off a game to keep it under Never record across restarts and scans. Pausing replay with the top-right status leaves individual game switches unchanged. Games are scanned at startup, including tray startup, and when opening Games. For other games, open their window and choose Add a game synxclip missed. Manually added games are also enabled by default. Only one window is recorded at a time. When it closes, synxclip checks for another enabled game. Turning off the game being recorded clears its unsaved replay.
 3. Under **Settings → Keys → Save replay**, choose **Key combination** (default Alt+F10) or **Single key** (default F10). Click the displayed shortcut and press a new one. Use F1–F24 alone in single-key mode. For a combination, use Ctrl or Alt with a letter, digit or function key, or Shift with a function key. Esc cancels editing. Each mode remembers its shortcut. Only the selected mode is active. Windows shortcuts apply even outside the game, and Settings shows conflicts. If Alt+F10 is taken, synxclip tries Ctrl+Shift+F10. Alt+F9 starts or stops replay by default. Clicking the replay strip or choosing Save clip in the tray also saves.
 4. Saved clips appear in Moments and under %USERPROFILE%\Videos\synxclip by default. Existing ClipRune media folders and custom destinations stay in place. Play opens the Rune player. Click the picture or press Space to pause. Drag the seek bar, use the arrows to step, or press Escape to return. Playback starts muted when system output is being captured. Unmuting can put playback audio in your replay.
@@ -27,7 +65,7 @@ Under **Settings > Games**, turn on **Hide game capture border** to request a bo
 - Settings is one scrollable page. The fixed sidebar jumps to Capture, Replay, Audio, Keys, Games, Storage and App. Returning from another tab restores the scroll position. Launch with `--settings` to open it directly.
 - Moments and Settings > Capture > Game only show a live view of the selected game, even with saved clips in the library. Select a saved clip to play or trim it, then use Back to live. Start replay to begin buffering. Previews while replay is off are enabled by default for selected games. They use Windows window capture without audio, encoding or replay history. Disable them under Settings > Games > Preview when replay is off. Previews pause when synxclip is minimized, closed to the tray, playing a clip, trimming or showing a page without a visible preview. Closing to the tray also clears the thumbnail and artwork caches. Live Moments previews are 640 x 360 at up to 30 fps. Settings and game covers remain capped at two updates per second. During replay, Moments collects up to 18 filtered history tiles while visible. The strip follows elapsed time and respects reduced motion. There is no desktop preview.
 - Capture defaults to Game only, native window size, 60 fps, 7.465 Mbps H.264 and the driver's speed setting. Choose a resolution rectangle, frame rate or quality row. Choose Custom and type a value followed by Enter for height or frame rate. The custom frame rate editor also exposes the optional speed control and the previous 12 and 16 Mbps choices. Resolution caps downscale on the GPU. Full desktop requires a separate manual start and captures the entire primary screen. There is no automatic desktop fallback.
-- The Game audio control includes all system output, including other applications. Each audio channel has a gain slider from −60 dB (mute) to +6 dB. The mic defaults off. Audio uses the default devices. Check the selection before enabling automatic capture. A failed input stops the session.
+- The Game audio control includes all system output, including other applications. Each audio channel has a gain slider from −60 dB (mute) to +6 dB. The mic defaults off. Audio uses the default devices. Check the selection before enabling automatic capture. If an audio device disconnects, synxclip retries it while video keeps buffering.
 - The default 30-second replay has a 44 MiB compressed packet budget. It discards whole keyframe groups, so saved duration may fall short by a keyframe interval, or more at the byte cap. One in-flight save can temporarily keep older packets alive. Saving holds the requested video boundary while delayed audio catches up.
 - Replay length (5 to 300 seconds) and audio levels can change live. Settings warns if the expected size exceeds the 384 MiB limit. Source, enabled audio devices, resolution, frame rate and encoder changes stage until stop and restart. Save wanted footage before stopping.
 - Start minimized controls manual launches. Start with Windows uses one per-user Run entry with `--startup` to skip loading the window, Moments and artwork at sign-in. Keep the executable in a stable location. Opening another copy leaves a working startup path intact. If the original file was moved, launching it in its new location repairs the path. Explicitly disabling startup persists across updates. Diagnostics are local. Error reporting and support uploads are disabled. Settings are separate under %LOCALAPPDATA%\synxclip. If the new settings file is missing, synxclip reads the previous ClipRune profile.
@@ -47,7 +85,7 @@ Starting with v0.1.8, synxclip checks public releases over HTTPS using WinHTTP. 
 
 The updater checks the [latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) in GitHub repository 1515679954. The tag and Windows file version must match. Downloads must match the [asset size and SHA-256 digest](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) from GitHub and the synxclip product name. Starting with v0.1.9, the updater also requires a detached RSA-3072 PKCS#1 v1.5 signature over the SHA-256 digest of the final executable. It verifies the signature using Windows CNG and the public key embedded in the installed app. A missing or invalid signature stops the update. The first upgrade from v0.1.8 still uses that version's existing GitHub digest and version checks.
 
-To publish a compatible build, build with `cargo build --release --locked` and run `./scripts/sign-release.ps1 -Thumbprint <certificate-thumbprint> -OutDir target/signed` in PowerShell with the matching Windows signing key. Publish `synxclip.exe`, `synxclip.exe.sig` and `synxclip.exe.sha256` together under the matching version tag. The private key stays in the signing account. Plan any public key change through an update signed by the current key. Losing access to it would require users to reinstall manually.
+To publish a compatible build, build with `cargo build --release --locked` and run `./scripts/sign-release.ps1 -Thumbprint <certificate-thumbprint> -OutDir target/signed` in PowerShell with the matching Windows signing key. Publish `synxclip-Setup.exe`, `synxclip.exe`, `synxclip.exe.sig` and `synxclip.exe.sha256` together under the matching version tag. The private key stays in the signing account. Plan any public key change through an update signed by the current key. Losing access to it would require users to reinstall manually.
 
 A verified update replaces the EXE on disk. The current replay continues until you quit. Save any wanted footage before quitting, then reopen the app or let it start at the next sign-in. Closing the window to the tray leaves the current version running. When started from the default per-user installation or Desktop, the updater also refreshes the other copy if both files were identical. A portable launch updates just that copy. The previous executable is kept in `%LOCALAPPDATA%\synxclip\updates\previous.exe.bak` or beside the EXE if Windows cannot move the backup.
 

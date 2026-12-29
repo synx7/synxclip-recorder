@@ -95,3 +95,14 @@ extern "C" bool clip_cover(const wchar_t* path, BYTE* rgba) {
                                       nullptr,0,WICBitmapPaletteTypeCustom)) &&
         SUCCEEDED(convert->CopyPixels(nullptr,320*4,320*180*4,rgba));
 }
+
+// The shortcut always points at the installed recorder, never the download.
+extern "C" bool synx_shortcut(const wchar_t* exe, const wchar_t* link) {
+    Apartment apt;
+    ComPtr<IShellLinkW> shortcut;
+    ComPtr<IPersistFile> file;
+    return SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&shortcut))) &&
+           SUCCEEDED(shortcut->SetPath(exe)) &&
+           SUCCEEDED(shortcut.As(&file)) && SUCCEEDED(file->Save(link, TRUE));
+}

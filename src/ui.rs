@@ -7,11 +7,14 @@ use rune::{AppHandle, Color, Cx, El, Family, ScrollSpec, TextStyle, Tx, col, el,
 use std::sync::mpsc::Sender;
 use synxclip::settings::{self, Settings};
 mod filmstrip;
+mod setup;
+pub use setup::Setup;
 const WHITE: &str = "#f5f5f5";
 const GREY: &str = "#909090";
 const DIM: &str = "#565656";
 const BG: &str = "#060606";
 pub struct Model {
+    pub setup: Option<Setup>,
     pub updater: Option<crate::updates::Control>,
     pub update_status: crate::updates::Status,
     pub tx: Sender<Command>,
@@ -42,6 +45,7 @@ pub struct Model {
 impl Model {
     pub fn new(tx: Sender<Command>, cfg: Settings) -> Self {
         Self {
+            setup: None,
             updater: None,
             update_status: Default::default(),
             tx,
@@ -330,59 +334,63 @@ fn top(s: &Model, w: f32) -> El {
                     .label("synxclip"),
             ),
         );
-    for (i, (name, width)) in [("Moments", 83.), ("Games", 70.), ("Settings", 82.)]
-        .into_iter()
-        .enumerate()
-    {
-        bar = bar.child(
-            link(name, name, i == s.page, 14., move |s, tx| {
-                s.prefs.edit = None;
-                if i != s.page {
-                    if s.page == 0 {
-                        s.library.pause();
+    if s.setup.is_none() {
+        for (i, (name, width)) in [("Moments", 83.), ("Games", 70.), ("Settings", 82.)]
+            .into_iter()
+            .enumerate()
+        {
+            bar = bar.child(
+                link(name, name, i == s.page, 14., move |s, tx| {
+                    s.prefs.edit = None;
+                    if i != s.page {
+                        if s.page == 0 {
+                            s.library.pause();
+                        }
+                        s.page = i;
+                        if i == 1 {
+                            s.load_catalog();
+                        }
+                        if i == 2 {
+                            s.resume_settings(tx);
+                        }
                     }
-                    s.page = i;
-                    if i == 1 {
-                        s.load_catalog();
+                    s.picker.clear();
+                    if i == 0 && !s.library.populated() {
+                        s.reload();
                     }
-                    if i == 2 {
-                        s.resume_settings(tx);
-                    }
-                }
-                s.picker.clear();
-                if i == 0 && !s.library.populated() {
-                    s.reload();
-                }
-            })
-            .pt(3.)
-            .w(width),
-        );
-    }
-    let status = if s.status.active {
-        if s.applied.desktop {
-            "Recording desktop"
-        } else {
-            "Replay on"
+                })
+                .pt(3.)
+                .w(width),
+            );
         }
-    } else if s.status.waiting {
-        "Waiting for a game"
+        let status = if s.status.active {
+            if s.applied.desktop {
+                "Recording desktop"
+            } else {
+                "Replay on"
+            }
+        } else if s.status.waiting {
+            "Waiting for a game"
+        } else {
+            "Replay off"
+        };
+        bar = bar
+            .child(el().grow(1.))
+            .child(
+                press("status", "Start or stop replay", |s, _| s.toggle())
+                    .h(40.)
+                    .gap(8.)
+                    .child(el().size(6., 6.).radius(3.).fill(c(if s.status.active {
+                        "#ff514b"
+                    } else {
+                        DIM
+                    })))
+                    .child(txt(status, 12., GREY)),
+            )
+            .child(el().w(20.));
     } else {
-        "Replay off"
-    };
-    bar = bar
-        .child(el().grow(1.))
-        .child(
-            press("status", "Start or stop replay", |s, _| s.toggle())
-                .h(40.)
-                .gap(8.)
-                .child(el().size(6., 6.).radius(3.).fill(c(if s.status.active {
-                    "#ff514b"
-                } else {
-                    DIM
-                })))
-                .child(txt(status, 12., GREY)),
-        )
-        .child(el().w(20.));
+        bar = bar.child(el().grow(1.));
+    }
     for (i, name) in ["Minimize", "Maximize", "Close"].into_iter().enumerate() {
         let shape = match i {
             0 => el().size(10., 1.).fill(c(GREY)),
@@ -410,6 +418,7 @@ fn top(s: &Model, w: f32) -> El {
                     tx.minimize()
                 }
                 1 => tx.toggle_maximized(),
+                _ if s.setup.is_some() => tx.quit(),
                 _ => match s.applied.close {
                     settings::Close::Taskbar => tx.minimize(),
                     settings::Close::Tray => tx.close_window(),
@@ -836,12 +845,18 @@ fn games(s: &Model, w: f32, h: f32) -> El {
 #[path = "preferences.rs"]
 mod preferences;
 pub fn on_key(s: &mut Model, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if s.setup.is_some() {
+        return setup::key(s, e, tx);
+    }
     if s.page == 0 && library::key(s, &e.key) {
         return true;
     }
     preferences::on_key(s, e, tx)
 }
 pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
+    if s.setup.is_some() {
+        return false;
+    }
     if s.library.deferred()
         && s.handle
             .as_ref()
@@ -881,6 +896,9 @@ pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
 pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
     s.recent.reduce_motion.set(cx.is_reduced_motion());
     let (w, h) = cx.window_size();
+    if let Some(setup) = &s.setup {
+        return setup::view(s, setup, w, h).child(top(s, w));
+    }
     let mut root = el()
         .w_full()
         .h_full()

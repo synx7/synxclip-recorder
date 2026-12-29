@@ -675,11 +675,18 @@ struct Session {
         --credits;
     }
 
+    void start_capture() {
+        // Consent can complete while the encoder opens. Apply it before
+        // Windows draws the first frame, then keep polling if still pending.
+        if (border_request) apply_border_request();
+        capture.StartCapture();
+    }
+
     void run() {
         open_source();
         if (!packet) {
             stage = "previewing selected game window";
-            capture.StartCapture();
+            start_capture();
             while (!stop(ctx) && !closed()) {
                 if (border_request) apply_border_request();
                 if (IsIconic(window) || !IsWindowVisible(window)) {
@@ -697,7 +704,7 @@ struct Session {
         open_encoder();
         stage = "starting game capture";
         if (capture)
-            capture.StartCapture();
+            start_capture();
         winrt::handle timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                    TIMER_ALL_ACCESS));
         if (!timer)

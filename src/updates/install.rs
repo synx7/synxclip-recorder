@@ -30,7 +30,7 @@ fn regular(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
-pub(super) fn digest(path: &Path) -> io::Result<String> {
+pub(crate) fn digest(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0; 65536];
@@ -169,6 +169,9 @@ impl Stage {
         } else {
             Err(INVALID)
         }
+    }
+    pub fn publish_new(self, path: &Path) -> Result<()> {
+        crate::windows::publish(&self.0, path).map_err(|_| WRITE)
     }
     fn mirror(source: &Path, path: &Path, original: &str, hash: &str) -> Result<()> {
         let (stage, mut output) = Self::new(path)?;

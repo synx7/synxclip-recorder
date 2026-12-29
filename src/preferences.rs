@@ -81,7 +81,7 @@ fn block(x: f32, y: f32, w: f32, h: f32, r: f32, color: &str) -> El {
 fn label(t: &str, x: f32, y: f32) -> El {
     txt(t, 14., GREY).absolute(x, y)
 }
-fn flag(on: bool) -> El {
+pub(super) fn flag(on: bool) -> El {
     el().size(36., 20.)
         .radius(10.)
         .fill(c(if on { WHITE } else { "#383838" }))

@@ -31,5 +31,7 @@ try {
     [IO.File]::WriteAllBytes("$path.sig", $sig)
     $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath "$path.sha256" -Value "$hash  synxclip.exe" -Encoding ASCII
+    # Setup uses the same verified image. Its filename selects install mode.
+    Copy-Item -LiteralPath $path -Destination (Join-Path $dir.FullName 'synxclip-Setup.exe')
     Write-Output $hash
 } finally { if ($rsa) { $rsa.Dispose() } }

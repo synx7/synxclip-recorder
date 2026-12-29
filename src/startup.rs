@@ -32,7 +32,7 @@ fn check(code: u32) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(code as i32))
     }
 }
-fn read(key: PCWSTR, name: PCWSTR) -> io::Result<Option<OsString>> {
+pub(crate) fn read(key: PCWSTR, name: PCWSTR) -> io::Result<Option<OsString>> {
     let mut buffer = vec![0u16; 32768];
     let mut bytes = (buffer.len() * 2) as u32;
     let code = unsafe {
@@ -53,7 +53,7 @@ fn read(key: PCWSTR, name: PCWSTR) -> io::Result<Option<OsString>> {
     let len = buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len());
     Ok(Some(OsString::from_wide(&buffer[..len])))
 }
-fn write(key: PCWSTR, name: PCWSTR, value: &std::ffi::OsStr) -> io::Result<()> {
+pub(crate) fn write(key: PCWSTR, name: PCWSTR, value: &std::ffi::OsStr) -> io::Result<()> {
     let data: Vec<_> = value.encode_wide().chain([0]).collect();
     check(unsafe {
         RegSetKeyValueW(
@@ -117,6 +117,21 @@ impl Startup {
         }
         Ok(())
     }
+}
+pub fn configured() -> bool {
+    !matches!(read(USER.preferences, CONFIGURED), Ok(None))
+}
+pub fn relocate(exe: &Path, uninstall: bool) -> io::Result<()> {
+    if let Some(target) = USER.target()? {
+        if uninstall {
+            if synxclip::settings::same_game(&target, exe) {
+                USER.configure(exe, Some(false))?;
+            }
+        } else if target != exe {
+            USER.register(exe)?;
+        }
+    }
+    Ok(())
 }
 pub fn initialize() -> io::Result<()> {
     USER.configure(&std::env::current_exe()?, None)

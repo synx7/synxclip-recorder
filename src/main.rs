@@ -2,6 +2,7 @@
 mod cache;
 mod catalog;
 mod engine;
+mod installer;
 mod library;
 mod picture;
 mod startup;
@@ -76,6 +77,9 @@ fn recorder_lock() -> std::io::Result<std::fs::File> {
 fn main() {
     rune::set_app_icon_resource(1);
     let test = std::env::args().any(|a| a == "--check-lifecycle");
+    if !test && installer::handled() {
+        return;
+    }
     let _lock = if test {
         None
     } else {
@@ -91,6 +95,8 @@ fn main() {
         }
     };
     let (tx, rx) = mpsc::channel();
+    let first = !test && installer::first_run();
+    let (ready, configured) = mpsc::channel();
     let mut discover_later = false;
     let cfg = if test {
         Settings::default()
@@ -116,18 +122,28 @@ fn main() {
     ];
     spec.families = ("Archivo, Inter", "Consolas");
     let mut model = ui::Model::new(tx.clone(), cfg.clone());
-    let (control, updater) = updates::channel(!cfg.disable_updates);
+    if first {
+        model.setup = Some(ui::Setup::new(ready.clone()));
+    }
+    let (control, updater) = updates::channel(!first && !cfg.disable_updates);
     if !test {
         model.updater = Some(control);
     }
-    if !test && let Err(error) = startup::initialize() {
+    if !first
+        && !test
+        && let Err(error) = startup::initialize()
+    {
         model.message = format!("Could not configure Start with Windows: {error}");
     }
     let mut app = spec
         .with_state(model)
         .on_open_args(|s, launch, _| {
             let settings = launch.args.iter().any(|a| a == "--settings");
-            if settings || !launch.args.iter().any(|a| a == "--startup") {
+            if s.setup.is_some() {
+                if let Some(handle) = &s.handle {
+                    handle.open();
+                }
+            } else if settings || !launch.args.iter().any(|a| a == "--startup") {
                 let _ = s.tx.send(Command::Open(settings));
             }
         })
@@ -135,6 +151,10 @@ fn main() {
         .on_close_request(|s, tx| {
             use synxclip::settings::Close;
             s.library.pause();
+            if s.setup.is_some() {
+                tx.quit();
+                return rune::CloseResponse::Defer;
+            }
             match s.applied.close {
                 Close::Taskbar => {
                     tx.minimize();
@@ -161,6 +181,9 @@ fn main() {
         let callback = refresh.clone();
         refresh.update(move |m, _| {
             m.handle = Some(callback);
+            if m.setup.is_some() {
+                return;
+            }
             m.reload();
             m.window_opened();
             m.update_preview();
@@ -198,6 +221,8 @@ fn main() {
         _ => {}
     });
     if tray.is_ok()
+        && !first
+        && !std::env::args().any(|a| a == "--show")
         && (cfg.startup_tray || test || std::env::args().any(|a| a == "--startup"))
         && !std::env::args().any(|a| a == "--settings")
     {
@@ -229,6 +254,15 @@ fn main() {
         let tx = tx.clone();
         let tray = tray.ok();
         thread::spawn(move || {
+            // No audio, hotkeys or capture session before setup completes.
+            let cfg = if first {
+                let Ok(Some(cfg)) = configured.recv() else {
+                    return;
+                };
+                cfg
+            } else {
+                cfg
+            };
             engine::run(handle, rx, tx, cfg, discover_later, |state| {
                 if let Some(tray) = &tray {
                     state.update_tray(tray);
@@ -237,6 +271,7 @@ fn main() {
         })
     };
     app.run();
+    let _ = ready.send(None);
     library::shutdown();
     drop(updates);
     let _ = tx.send(Command::Quit);

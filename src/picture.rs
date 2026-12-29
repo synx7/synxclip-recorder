@@ -16,7 +16,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, radius: f32, color: &str) -> El {
         .fill(paint(color))
 }
 
-fn monitor(desktop: bool, live: Option<&rune::Pixels>) -> El {
+pub(crate) fn monitor(desktop: bool, live: Option<&rune::Pixels>) -> El {
     let mut game = rect(31., 28., 394., 222., 6., "#252525");
     if !desktop && let Some(px) = live {
         game = game.pixels_fit(px, rune::SurfaceFit::Fit);
