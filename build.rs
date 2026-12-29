@@ -40,6 +40,7 @@ fn main() {
         "mfuuid",
         "ole32",
         "oleaut32",
+        "mmdevapi",
         "user32",
         "advapi32",
         "shell32",

@@ -16,6 +16,8 @@
 #include <cstdint>
 
 namespace {
+// MediaTranscoder writes one audio stream. Matches SEPARATE_AUDIO in native.rs.
+constexpr HRESULT separate_audio = HRESULT(0xA0040001);
 using namespace winrt::Windows::Foundation;
 using namespace winrt::Windows::Media::MediaProperties;
 using namespace winrt::Windows::Media::Transcoding;
@@ -90,11 +92,19 @@ extern "C" int clip_media(const wchar_t *path, const wchar_t *output, int64_t at
         if (output) {
             if (at < 0 || at >= length || span <= 0 || span > length - at + 100000)
                 return E_INVALIDARG;
-            com_ptr<IMFMediaType> audio;
-            const auto audio_hr =
-                reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, audio.put());
-            if (FAILED(audio_hr) && audio_hr != MF_E_INVALIDSTREAMNUMBER)
-                return audio_hr;
+            unsigned audio = 0;
+            for (DWORD i = 0;; ++i) {
+                com_ptr<IMFMediaType> type;
+                const auto hr = reader->GetNativeMediaType(i, 0, type.put());
+                if (hr == MF_E_INVALIDSTREAMNUMBER)
+                    break;
+                check_hresult(hr);
+                GUID major{};
+                check_hresult(type->GetMajorType(&major));
+                audio += major == MFMediaType_Audio;
+            }
+            if (audio > 1)
+                return separate_audio;
             reader = nullptr;
             auto profile = MediaEncodingProfile::CreateMp4(VideoEncodingQuality::HD1080p);
             if (!audio)

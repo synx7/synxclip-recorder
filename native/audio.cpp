@@ -4,6 +4,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
+#include <audiopolicy.h>
+#include <tlhelp32.h>
+#include <wrl/implements.h>
 #include <mmdeviceapi.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -13,17 +17,20 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
+#include <unordered_map>
 
 namespace {
 using Microsoft::WRL::ComPtr;
 using Stop = int (*)(void*);
-using Packet = void (*)(void*, const uint8_t*, size_t, int64_t, int64_t);
+using Packet = void (*)(void*, const uint8_t*, size_t, int64_t, int64_t, int);
 using Status = void (*)(void*, const char*);
 constexpr int64_t rate = 48000, second = 10000000;
 constexpr int block = 1024;
@@ -181,6 +188,8 @@ struct Input {
     }
 };
 
+#include "filtered_audio.h"
+
 struct Sample {
     ComPtr<IMFSample> sample;
     ComPtr<IMFMediaBuffer> buffer;
@@ -212,6 +221,7 @@ class Encoder {
     Sample reusable;
     void* ctx;
     Packet packet;
+    int track;
     int64_t frame = 0;
 
     void receive() {
@@ -235,7 +245,7 @@ class Encoder {
             DWORD n;
             check(bytes->Lock(&p, nullptr, &n));
             if (n) {
-                packet(ctx, p, n, pts, ticks(frame + block) - ticks(frame));
+                packet(ctx, p, n, pts, ticks(frame + block) - ticks(frame), track);
                 frame += block;
             }
             check(bytes->Unlock());
@@ -243,7 +253,7 @@ class Encoder {
     }
 
 public:
-    Encoder(void* context, Packet send) : ctx(context), packet(send) {
+    Encoder(void* context, Packet send, int index) : ctx(context), packet(send), track(index) {
         check(CoCreateInstance(__uuidof(AACMFTEncoder), nullptr, CLSCTX_INPROC_SERVER,
                                IID_PPV_ARGS(&mft)));
         check(mft->SetInputType(0, format(false).Get(), 0));
@@ -288,15 +298,21 @@ int16_t mix(int16_t a, int16_t b, uint64_t levels) {
 }
 } // namespace
 
-extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now)(void*), void* ctx, Stop stop, Packet packet, Status status) {
+extern "C" int clip_audio(int source, unsigned filters, int split, uint64_t (*gains)(void*), int (*source_now)(void*), void* ctx, Stop stop, Packet packet, Status status) {
     if (!gains || !source_now || !stop || !packet || !source || source < -3 || source > 3) return E_INVALIDARG;
     const char* stage = "initialization";
     try {
         Runtime runtime;
         runtime.start();
         stage = "AAC encoder";
-        Encoder encoder(ctx, packet);
+        const int inputs = std::abs(source);
+        const bool dual = split && inputs == 3;
+        Encoder encoder(ctx, packet, split && inputs == 2 ? 1 : 0);
+        std::unique_ptr<Encoder> voice;
+        if (dual) voice = std::make_unique<Encoder>(ctx, packet, 1);
         std::unique_ptr<Input> system, mic;
+        std::unique_ptr<FilteredDesktop> filtered;
+        if (source > 0 && (inputs & 1) && filters) filtered = std::make_unique<FilteredDesktop>();
         const int64_t origin = now();
         int64_t system_retry = 0, mic_retry = 0;
         int missing = -1;
@@ -321,22 +337,18 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
         };
         // Consent can change while Media Foundation initializes.
         if (source_now(ctx) != source) return 0;
-        if (source > 0 && (source & 1)) update(system, false, system_retry, origin, 0);
+        if (filtered) filtered->read(origin, origin, 0, filters);
+        else if (source > 0 && (source & 1)) update(system, false, system_retry, origin, 0);
         if (source > 0 && (source & 2) && source_now(ctx) == source)
             update(mic, true, mic_retry, origin, 0);
         int64_t pos = 0;
         for (;;) {
             const int requested = source_now(ctx);
             if (requested != source) {
-                // Keep the AAC clock and the unchanged endpoint alive. A
-                // deliberate switch is not a device failure and needs no backoff.
-                if ((requested ^ source) & 1) { system.reset(); system_retry = 0; }
-                if ((requested ^ source) & 2) { mic.reset(); mic_retry = 0; }
-                source = requested;
-                if (!source) {
-                    if (status) status(ctx, "");
-                    break;
-                }
+                // The next invocation owns the new endpoints and encoder layout.
+                // Do not drain queued output into a different routing policy.
+                if (status) status(ctx, "");
+                return 0;
             }
             const bool done = stop(ctx) != 0;
             const int64_t time = now();
@@ -351,43 +363,57 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
             if (until - pos >= Input::capacity) {
                 pos = (until / block - 1) * block;
                 if (system) system->samples.fill({});
+                if (filtered) filtered->clear_samples();
                 if (mic) mic->samples.fill({});
             }
             if (source > 0 && !done) {
-                if (source & 1) update(system, false, system_retry, time, pos);
+                bool desktop_ok = false;
+                if (filtered) desktop_ok = filtered->read(time, origin, pos, filters);
+                else if (source & 1) {
+                    update(system, false, system_retry, time, pos);
+                    desktop_ok = bool(system);
+                }
                 if ((source & 2) && source_now(ctx) == source)
                     update(mic, true, mic_retry, time, pos);
-                const int next = source & ((system ? 0 : 1) | (mic ? 0 : 2));
+                const int next = source & ((desktop_ok ? 0 : 1) | (mic ? 0 : 2));
                 if (missing != next && status) {
                     missing = next;
                     status(ctx, next == 3 ? "Audio devices unavailable. Retrying both inputs." :
                                 next == 2 ? "Microphone unavailable. Retrying." :
+                                next == 1 && filtered ? "Some app audio unavailable. Music filters stay on." :
                                 next == 1 ? "System audio unavailable. Retrying." : "");
                 }
             }
             stage = "AAC encoding";
             for (; pos + block <= until; pos += block) {
                 if (source_now(ctx) != source) break;
-                Pcm pcm;
+                Pcm pcm, mic_pcm;
                 const auto levels = gains(ctx);
                 for (int i = 0; i < block; ++i) {
+                    Stereo a{}, b{};
                     if (source < 0) {
                         // Distinct test tones exercise the real mixer and AAC encoder.
-                        const auto a = (-source & 1) ? static_cast<int16_t>(8000 * std::sin((pos + i) * 0.1)) : 0;
-                        const auto b = (-source & 2) ? static_cast<int16_t>(8000 * std::sin((pos + i) * 0.3)) : 0;
-                        const auto test = mix(a, b, levels);
-                        pcm[i] = {test, test};
+                        if (inputs & 1) a.l = a.r = static_cast<int16_t>(8000 * std::sin((pos + i) * 0.1));
+                        if (inputs & 2) b.l = b.r = static_cast<int16_t>(8000 * std::sin((pos + i) * 0.3));
                     } else {
-                        const auto a = system ? system->take(pos + i) : Stereo{};
-                        const auto b = mic ? mic->take(pos + i) : Stereo{};
+                        if (filtered) a = filtered->take(pos + i);
+                        else if (system) a = system->take(pos + i);
+                        if (mic) b = mic->take(pos + i);
+                    }
+                    if (dual) {
+                        pcm[i] = {mix(a.l, 0, levels), mix(a.r, 0, levels)};
+                        mic_pcm[i] = {mix(0, b.l, levels), mix(0, b.r, levels)};
+                    } else {
                         pcm[i] = {mix(a.l, b.l, levels), mix(a.r, b.r, levels)};
                     }
                 }
                 encoder.encode(pcm, origin, pos);
+                if (voice) voice->encode(mic_pcm, origin, pos);
             }
             if (done) break;
         }
         encoder.finish();
+        if (voice) voice->finish();
         return 0;
     } catch (HRESULT hr) {
         char reason[128];

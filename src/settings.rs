@@ -144,6 +144,12 @@ pub struct Settings {
     #[serde(default)]
     pub gains: [i32; 2],
     #[serde(default)]
+    pub exclude_spotify: bool,
+    #[serde(default)]
+    pub exclude_sonora: bool,
+    #[serde(default)]
+    pub separate_audio: bool,
+    #[serde(default)]
     pub folder: Option<PathBuf>,
     #[serde(default)]
     pub close: Close,
@@ -161,6 +167,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_save_key: Option<Shortcut>,
 }
+
+/// Bitrate of each AAC track.
+const AUDIO_KBPS: usize = 160;
 
 fn default_hide_game_border() -> bool {
     true
@@ -186,6 +195,9 @@ impl Default for Settings {
             hide_idle_preview: false,
             hide_game_border: true,
             gains: [0; 2],
+            exclude_spotify: false,
+            exclude_sonora: false,
+            separate_audio: false,
             folder: None,
             close: Close::Tray,
             sound: false,
@@ -213,6 +225,11 @@ impl Settings {
         self.audio & (i32::from(self.gains[0] > -60) | (i32::from(self.gains[1] > -60) << 1))
     }
 
+    /// Two tracks need two open inputs. A single input always records one track.
+    pub fn separate_tracks(&self) -> bool {
+        self.separate_audio && self.audio_inputs() == 3
+    }
+
     pub fn select_save_mode(&mut self, single: bool) {
         if self.keys[0].single() == single {
             return;
@@ -232,7 +249,14 @@ impl Settings {
         self.folder.clone().unwrap_or_else(clips)
     }
     pub fn expected_bytes(&self) -> usize {
-        (self.kbps as usize + if self.audio != 0 { 160 } else { 0 }) * 125 * self.seconds as usize
+        let audio = if self.separate_tracks() {
+            2 * AUDIO_KBPS
+        } else if self.audio_inputs() != 0 {
+            AUDIO_KBPS
+        } else {
+            0
+        };
+        (self.kbps as usize + audio) * 125 * self.seconds as usize
     }
     pub fn estimated_seconds(&self) -> u32 {
         let per_second = self.expected_bytes() / self.seconds.max(1) as usize;
@@ -361,7 +385,8 @@ impl Settings {
     }
     pub fn cap(&self) -> usize {
         // Allow peak VBR bursts and an extra keyframe interval, with a hard ceiling.
-        ((self.kbps as usize + 160) * 125 * (self.seconds as usize + 3) * 3 / 2)
+        let audio = AUDIO_KBPS * (1 + usize::from(self.separate_tracks()));
+        ((self.kbps as usize + audio) * 125 * (self.seconds as usize + 3) * 3 / 2)
             .clamp(16 << 20, 384 << 20)
     }
     pub fn include_detected<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) -> bool {
@@ -537,12 +562,16 @@ mod tests {
         draft.gains[1] = -60;
         draft.audio = 1;
         draft.recycle = false;
+        draft.exclude_spotify = true;
+        draft.exclude_sonora = true;
+        draft.separate_audio = true;
         draft.folder = Some(PathBuf::from(r"C:\Clips"));
         draft.set_game(live.game.clone(), false);
         let next = draft.while_recording(&live);
         assert_eq!((next.fps, next.height), (60, 0));
         assert_eq!((next.audio, next.gains[1]), (1, -60));
         assert!(!next.recycle && next.folder == draft.folder);
+        assert!(next.exclude_spotify && next.exclude_sonora && next.separate_audio);
         assert!(next.enabled_games().next().is_none());
     }
     #[test]
@@ -563,6 +592,39 @@ mod tests {
         s.seconds = 300;
         s.kbps = 37325;
         assert_eq!(s.estimated_seconds(), 85);
+    }
+    #[test]
+    fn second_track_is_budgeted_only_when_both_inputs_record() {
+        let mixed = Settings {
+            audio: 3,
+            ..Default::default()
+        };
+        let mut split = Settings {
+            separate_audio: true,
+            ..mixed.clone()
+        };
+        assert!(split.separate_tracks() && !mixed.separate_tracks());
+        assert_eq!(
+            split.expected_bytes() - mixed.expected_bytes(),
+            160 * 125 * 30
+        );
+        assert_eq!(split.cap() - mixed.cap(), 160 * 125 * 33 * 3 / 2);
+        for (audio, gains) in [(0, [0, 0]), (1, [0, 0]), (2, [0, 0]), (3, [0, -60])] {
+            split.audio = audio;
+            split.gains = gains;
+            let single = Settings {
+                separate_audio: false,
+                ..split.clone()
+            };
+            assert!(!split.separate_tracks());
+            assert_eq!(split.expected_bytes(), single.expected_bytes());
+            assert_eq!(split.cap(), single.cap());
+        }
+        split.audio = 3;
+        split.gains = [0; 2];
+        split.seconds = 300;
+        split.kbps = 37325;
+        assert_eq!(split.cap(), 384 << 20);
     }
     #[test]
     fn game_rules_round_trip_without_enabling_disabled_games() {
@@ -639,6 +701,7 @@ mod tests {
         let old = r#"{"height":0,"desktop":false,"game":"","seconds":30,"fps":60,"kbps":12000,"speed":33,"audio":1,"startup_tray":false,"auto":false}"#;
         let s: Settings = serde_json::from_str(old).unwrap();
         assert!(s.valid());
+        assert!(!s.exclude_spotify && !s.exclude_sonora && !s.separate_audio);
         assert!(
             s.hide_game_border,
             "profiles without the field should get the safe borderless default"
@@ -668,6 +731,9 @@ mod tests {
             disable_updates: true,
             hide_game_border: true,
             gains: [-60, 6],
+            exclude_spotify: true,
+            exclude_sonora: true,
+            separate_audio: true,
             fps: 240,
             height: 888,
             kbps: 37325,

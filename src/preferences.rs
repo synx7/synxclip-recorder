@@ -7,10 +7,10 @@ const SECTIONS: [(&str, f32); 7] = [
     ("Capture", 0.),
     ("Replay", 1333.),
     ("Audio", 1713.),
-    ("Keys", 2025.),
-    ("Games", 2257.),
-    ("Storage", 2441.),
-    ("App", 2773.),
+    ("Keys", 2289.),
+    ("Games", 2521.),
+    ("Storage", 2705.),
+    ("App", 3037.),
 ];
 const TOP: f32 = 43.;
 const TRACK: f32 = 920.;
@@ -539,17 +539,7 @@ fn set_auto(s: &mut Model, on: bool) {
 fn audio(s: &Model) -> El {
     let d = &s.draft;
     let mut panel = el().child(label("Audio", 0., 10.));
-    for (i, name) in [
-        if d.desktop {
-            "System audio"
-        } else {
-            "Game audio"
-        },
-        "Microphone",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, name) in ["Desktop audio", "Microphone"].into_iter().enumerate() {
         let y = 120. * i as f32;
         let bit = 1 << i;
         let enabled = d.audio & bit != 0;
@@ -564,10 +554,14 @@ fn audio(s: &Model) -> El {
         .absolute(0., y + 33.)
         .size(TRACK, 40.)
         .child(txt(name, 18., if enabled { WHITE } else { "#626262" }));
-        if i == 0 && !d.desktop {
-            line = line
-                .child(el().w(12.))
-                .child(txt("All system output", 14., DIM));
+        if i == 0 {
+            let source = match (d.exclude_spotify, d.exclude_sonora) {
+                (false, false) => "All system output",
+                (true, false) => "Apps except Spotify",
+                (false, true) => "Apps except Sonora",
+                (true, true) => "Apps except Spotify and Sonora",
+            };
+            line = line.child(el().w(12.)).child(txt(source, 14., DIM));
         }
         if i == 1 {
             line = line.child(el().w(12.)).child(txt(
@@ -611,10 +605,61 @@ fn audio(s: &Model) -> El {
             )
             .child(track.opacity(if enabled { 1. } else { 0.35 }));
     }
-    panel.child(txt(
-        "Muting the mic clears buffered audio. System audio can still include mic monitoring and voice chat.",
-        14., GREY,
-    ).absolute(0., 270.))
+    let mute = if d.separate_audio {
+        "Muting the mic clears its buffered audio and keeps desktop audio."
+    } else {
+        "Muting the mic clears all buffered audio."
+    };
+    let filter = if d.separate_audio {
+        "Changing a filter clears buffered desktop audio."
+    } else {
+        "Changing a filter while capturing desktop audio clears the buffered mix."
+    };
+    let tracks = if d.separate_audio && !d.separate_tracks() {
+        "Needs Desktop audio and Microphone on. Changing this clears all buffered audio."
+    } else {
+        "Changing this clears all buffered audio."
+    };
+    panel
+        .child(label(
+            &format!("{mute} Desktop audio can still include mic monitoring and voice chat."),
+            0.,
+            270.,
+        ))
+        .child(label("Exclude from desktop audio", 0., 312.))
+        .child(
+            row()
+                .absolute(0., 331.)
+                .gap(32.)
+                .child(option("Exclude Spotify", d.exclude_spotify, |s| {
+                    s.draft.exclude_spotify = !s.draft.exclude_spotify;
+                    s.changed()
+                }))
+                .child(option("Exclude Sonora", d.exclude_sonora, |s| {
+                    s.draft.exclude_sonora = !s.draft.exclude_sonora;
+                    s.changed()
+                })),
+        )
+        .child(label(
+            "Keep listening while you record. Browser tabs stay audible in clips. Requires Windows build 20348 or later.",
+            0.,
+            381.,
+        ))
+        .child(label(filter, 0., 401.))
+        .child(label("Tracks", 0., 443.))
+        .child(
+            option("Separate audio tracks", d.separate_audio, |s| {
+                s.draft.separate_audio = !s.draft.separate_audio;
+                s.changed()
+            })
+            .absolute(0., 462.),
+        )
+        .child(label(
+            "Saves Desktop and Microphone as two AAC tracks. Players usually play only the first track, Desktop.",
+            0.,
+            512.,
+        ))
+        .child(label(tracks, 0., 532.))
 }
 fn keys(s: &Model) -> El {
     let single = s.draft.keys[0].single();
@@ -1218,6 +1263,23 @@ mod tests {
             click(&mut rt, "Microphone");
             assert!(matches!(rx.try_recv(), Ok(Command::Apply(s)) if s.audio_inputs() == 1));
             assert_eq!(Settings::load().audio, 1);
+            // The audio options also reach the engine and the profile while a
+            // video edit is pending.
+            let flags = |s: &Settings| [s.exclude_spotify, s.exclude_sonora, s.separate_audio];
+            let names = ["Exclude Spotify", "Exclude Sonora", "Separate audio tracks"];
+            let mut expected = [false; 3];
+            assert_eq!(flags(&Settings::load()), expected);
+            for on in [true, false] {
+                for (i, name) in names.into_iter().enumerate() {
+                    click(&mut rt, name);
+                    expected[i] = on;
+                    assert!(
+                        matches!(rx.try_recv(), Ok(Command::Apply(s)) if flags(&s) == expected && s.audio == 1 && s.fps == 60),
+                        "{name} {on}"
+                    );
+                    assert_eq!(flags(&Settings::load()), expected, "{name} {on}");
+                }
+            }
             // Recovering the previous profile must never resurrect a live mic.
             fs::write(settings::root().join("settings.json"), b"{").unwrap();
             assert_eq!(Settings::load().audio, 1);
@@ -1268,6 +1330,13 @@ mod tests {
                 );
                 assert!((rect[1] - 88.).abs() < 1., "{w} {name} {rect:?}");
                 assert_eq!(rt.find("nav-App").unwrap().1, 348.);
+                if i == 2 {
+                    let end = rt.presented("section-Keys").unwrap().0[1];
+                    for key in ["Exclude Spotify", "Exclude Sonora", "Separate audio tracks"] {
+                        let (x, y) = rt.find(key).unwrap();
+                        assert!(x > 0. && x < w && y > 88. && y < h.min(end), "{key} at {y}");
+                    }
+                }
                 if i == 4 {
                     let (x, y) = rt.find("Hide game capture border").unwrap();
                     assert!(x > 0. && x < w && y > 88. && y < h);

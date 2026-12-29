@@ -17,7 +17,27 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .unwrap_or(5)
         .clamp(2, 120);
-    if args.iter().any(|a| a == "--preview") {
+    if args.iter().any(|a| a == "--split" || a == "--mixed") {
+        let cfg = synxclip::settings::Settings {
+            audio: 3,
+            separate_audio: args.iter().any(|a| a == "--split"),
+            speed,
+            ..Default::default()
+        };
+        let mut session = synxclip::capture::Session::start(0, &cfg);
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let start = std::time::Instant::now();
+        session.pending_save()?().write_mp4(Path::new(path))?;
+        println!(
+            "save_ms={} bytes={}",
+            start.elapsed().as_millis(),
+            session.stats().1
+        );
+        if !session.stop() {
+            return Err(session.note());
+        }
+        Ok(())
+    } else if args.iter().any(|a| a == "--preview") {
         preview_test(Path::new(path), speed, secs)
     } else {
         synxclip::capture::smoke(Path::new(path), speed, secs)

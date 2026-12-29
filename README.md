@@ -2,7 +2,7 @@
 
 In our [1080p benchmark](docs/benchmark.md), synxclip v0.1.12 used less CPU time and **56% less RAM** than OBS Replay Buffer with both apps started in the tray. Both saved **60 FPS**.
 
-Press **Alt+F10** to save up to the last 30 seconds of gameplay. Watch and trim your clips in Moments.
+Press **Alt+F10** to save up to the last 30 seconds of gameplay. Watch, trim or delete clips in Moments. In **Settings → Audio**, exclude Spotify or Sonora from clips while you keep listening, or save desktop sound and your microphone on separate tracks.
 
 **[Download for Windows x64](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip-Setup.exe)** · [Standalone EXE](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip.exe) · [Setup and controls](docs/guide.md)
 

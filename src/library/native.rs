@@ -6,6 +6,9 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+/// The Windows transcoder would drop every audio track after the first.
+/// Matches `separate_audio` in media.cpp.
+const SEPARATE_AUDIO: i32 = 0xA004_0001_u32 as i32;
 unsafe extern "C" {
     fn clip_media(
         path: *const u16,
@@ -71,6 +74,12 @@ pub(super) fn read(
             cancelled,
         )
     };
+    if hr == SEPARATE_AUDIO {
+        return Err(
+            "FFmpeg is required to trim separate audio tracks. Install FFmpeg, then retry. The original is unchanged."
+                .into(),
+        );
+    }
     if hr != 0 {
         return Err(format!(
             "Windows media error 0x{:08X}. Check the clip or install FFmpeg.",

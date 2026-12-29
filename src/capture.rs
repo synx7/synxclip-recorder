@@ -31,11 +31,13 @@ unsafe extern "C" {
     ) -> i32;
     fn clip_audio(
         source: i32,
+        filters: u32,
+        split: i32,
         gains: extern "C" fn(*mut c_void) -> u64,
         source_now: extern "C" fn(*mut c_void) -> i32,
         ctx: *mut c_void,
         stop: Stop,
-        packet: extern "C" fn(*mut c_void, *const u8, usize, i64, i64),
+        packet: extern "C" fn(*mut c_void, *const u8, usize, i64, i64, i32),
         status: Status,
     ) -> i32;
 }
@@ -47,12 +49,14 @@ struct Context {
     frames: AtomicU64,
     audio: AtomicU64,
     // Both change under the `replay` lock, so `audio_ready` cannot miss one.
-    audio_end: AtomicI64,
+    audio_end: [AtomicI64; 2],
     audio_open: AtomicBool,
     audio_ready: Condvar,
     audio_source: AtomicI32,
+    filters: AtomicU8,
+    split: AtomicBool,
     // One audio worker owns each encoder until clip_audio returns. Reject
-    // its delayed output, including drain packets, across a microphone mute.
+    // its delayed output, including drain packets, across routing changes.
     reset_audio: AtomicBool,
     gains: AtomicU64,
     preview_fps: AtomicU8,
@@ -60,19 +64,27 @@ struct Context {
     preview_ready: OnceLock<Box<dyn Fn() + Send + Sync>>,
     preview: Mutex<Option<Vec<u8>>>,
 }
+fn music_filters(cfg: &Settings) -> u8 {
+    u8::from(cfg.exclude_spotify) | (u8::from(cfg.exclude_sonora) << 1)
+}
+
 impl Context {
     fn new(s: &Settings, source: i32) -> Self {
+        let mut replay = Replay::new(s.seconds, s.cap());
+        replay.set_split(s.separate_audio);
         Self {
             stop: AtomicBool::new(false),
-            replay: Mutex::new(Replay::new(s.seconds, s.cap())),
+            replay: Mutex::new(replay),
             note: Mutex::new(String::new()),
             audio_warning: Mutex::new(String::new()),
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
-            audio_end: AtomicI64::new(0),
+            audio_end: Default::default(),
             audio_open: AtomicBool::new(source != 0),
             audio_ready: Condvar::new(),
             audio_source: AtomicI32::new(source),
+            split: AtomicBool::new(s.separate_audio),
+            filters: AtomicU8::new(music_filters(s)),
             reset_audio: AtomicBool::new(false),
             gains: AtomicU64::new(levels(s.gains)),
             preview_fps: AtomicU8::new(0),
@@ -81,10 +93,28 @@ impl Context {
             preview: Mutex::new(None),
         }
     }
-    fn begin_audio(&self) -> i32 {
+    fn begin_audio(&self) -> (i32, u32, i32) {
         let _ring = self.replay.lock().unwrap();
         self.reset_audio.store(false, Ordering::Release);
-        self.audio_source.load(Ordering::Acquire)
+        (
+            self.audio_source.load(Ordering::Acquire),
+            self.filters.load(Ordering::Relaxed) as u32,
+            self.split.load(Ordering::Relaxed) as i32,
+        )
+    }
+    // Called with the replay lock held. A fast encoder must not end the
+    // bounded save wait while another enabled track is still catching up.
+    fn waiting_for_audio(&self, end: i64) -> bool {
+        let inputs = self.audio_source.load(Ordering::Relaxed).abs();
+        let tracks = if self.split.load(Ordering::Relaxed) {
+            inputs
+        } else {
+            i32::from(inputs != 0)
+        };
+        self.audio_end
+            .iter()
+            .enumerate()
+            .any(|(i, at)| tracks & (1 << i) != 0 && at.load(Ordering::Relaxed) < end)
     }
     // While audio is closed no packet can arrive, so a save must not wait.
     fn set_audio_open(&self, open: bool) {
@@ -102,8 +132,7 @@ impl Context {
         let (ring, _) = self
             .audio_ready
             .wait_timeout_while(self.replay.lock().unwrap(), limit, |_| {
-                self.audio_open.load(Ordering::Acquire)
-                    && self.audio_end.load(Ordering::Acquire) < end
+                self.audio_open.load(Ordering::Acquire) && self.waiting_for_audio(end)
             })
             .unwrap();
         ring.finish_audio(&mut saved);
@@ -210,18 +239,22 @@ extern "C" fn video(
     );
     c.frames.fetch_add(1, Ordering::Relaxed);
 }
-extern "C" fn audio(ctx: *mut c_void, data: *const u8, len: usize, pts: i64, dur: i64) {
+extern "C" fn audio(ctx: *mut c_void, data: *const u8, len: usize, pts: i64, dur: i64, track: i32) {
     let c = unsafe { &*ctx.cast::<Context>() };
-    if data.is_null() || len == 0 {
+    if data.is_null() || len == 0 || !(0..=1).contains(&track) {
         return;
     }
     let mut ring = c.replay.lock().unwrap();
     if c.reset_audio.load(Ordering::Acquire) {
         return;
     }
-    ring.audio(unsafe { std::slice::from_raw_parts(data, len) }, pts, dur);
-    c.audio_end
-        .fetch_max(pts.saturating_add(dur), Ordering::Release);
+    ring.audio_track(
+        track as usize,
+        unsafe { std::slice::from_raw_parts(data, len) },
+        pts,
+        dur,
+    );
+    c.audio_end[track as usize].fetch_max(pts.saturating_add(dur), Ordering::Release);
     drop(ring);
     c.audio_ready.notify_all();
     c.audio.fetch_add(1, Ordering::Relaxed);
@@ -328,8 +361,7 @@ impl Session {
             let c = ctx.clone();
             threads.push(thread::spawn(move || {
                 while !c.stop.load(Ordering::Acquire) {
-                    let mut selected = c.audio_source.load(Ordering::Acquire);
-                    if selected == 0 {
+                    if c.audio_source.load(Ordering::Acquire) == 0 {
                         c.set_audio_open(false);
                         // Check again after taking any locks. A concurrent change
                         // or stop leaves a wake token even if it beats park().
@@ -341,7 +373,7 @@ impl Session {
                         continue;
                     }
                     run_audio(&c.stop, || {
-                        selected = c.begin_audio();
+                        let (selected, filters, split) = c.begin_audio();
                         if selected == 0 {
                             return 0;
                         }
@@ -349,6 +381,8 @@ impl Session {
                         let code = unsafe {
                             clip_audio(
                                 selected,
+                                filters,
+                                split,
                                 gains,
                                 audio_source,
                                 Arc::as_ptr(&c).cast_mut().cast(),
@@ -443,16 +477,44 @@ impl Session {
         let next = source_for(self.hwnd, cfg.audio_inputs());
         let mut ring = c.replay.lock().unwrap();
         c.gains.store(levels(cfg.gains), Ordering::Release);
-        let old = c.audio_source.swap(next, Ordering::AcqRel);
-        if old.abs() & 2 != 0 && next.abs() & 2 == 0 {
-            c.reset_audio.store(true, Ordering::Release);
-            ring.discard_audio();
-            c.audio_end.store(0, Ordering::Release);
+        let old = c.audio_source.load(Ordering::Relaxed);
+        let filters = music_filters(cfg);
+        let changed_filter = c.filters.load(Ordering::Relaxed) != filters;
+        let changed_layout = c.split.load(Ordering::Relaxed) != cfg.separate_audio;
+        if (next.abs() | old.abs()) & 1 == 0 && !changed_layout {
+            // A filter edit while only the microphone is armed must not
+            // restart that input or throw away its buffered audio.
+            c.filters.store(filters, Ordering::Relaxed);
+            if old == next {
+                return;
+            }
         }
-        drop(ring);
-        if old == next {
+        if old == next && !changed_layout && !changed_filter {
             return;
         }
+        c.reset_audio.store(true, Ordering::Release);
+        c.audio_source.store(next, Ordering::Release);
+        c.filters.store(filters, Ordering::Relaxed);
+        c.split.store(cfg.separate_audio, Ordering::Relaxed);
+        ring.set_split(cfg.separate_audio);
+        // A mixed AAC packet cannot be unmixed. With separate tracks, keep
+        // the unaffected input's entire history, including on recovery saves.
+        let removed = (old.abs() & !next.abs()) | i32::from(changed_filter && old.abs() & 1 != 0);
+        if cfg.separate_audio {
+            for i in 0..2 {
+                if removed & (1 << i) != 0 {
+                    ring.discard_track(i);
+                }
+            }
+        } else if removed != 0 {
+            ring.discard_audio();
+        }
+        for at in &c.audio_end {
+            at.store(0, Ordering::Relaxed);
+        }
+        drop(ring);
+        c.audio_warning.lock().unwrap().clear();
+        c.audio_ready.notify_all();
         self.wake_audio();
     }
     pub fn stop(&mut self) -> bool {
@@ -566,7 +628,7 @@ fn feed(c: &Context, pts: i64, video_frame: bool) {
         let key = i32::from(pts == 0);
         video(ctx, data.as_ptr(), 1, pts, 1_000, key, 640, 480);
     } else {
-        audio(ctx, data.as_ptr(), 1, pts, 500);
+        audio(ctx, data.as_ptr(), 1, pts, 500, 0);
     }
 }
 
@@ -598,10 +660,61 @@ fn muting_revokes_buffered_and_delayed_mic_packets_even_after_quick_unmute() {
         session.set_audio(&cfg);
         feed(&c, 500, false);
         assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
-        assert_eq!(c.begin_audio(), 3);
+        assert_eq!(c.begin_audio(), (3, 0, 0));
         feed(&c, 500, false);
         assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
     }
+}
+
+#[test]
+fn split_waits_for_both_tracks_and_discards_only_affected_audio() {
+    let mut cfg = Settings {
+        audio: 3,
+        separate_audio: true,
+        ..Default::default()
+    };
+    let ctx = Arc::new(Context::new(&cfg, 3));
+    let session = Session {
+        ctx: ctx.clone(),
+        hwnd: 1,
+        threads: vec![],
+    };
+    let push = |index| {
+        audio(
+            Arc::as_ptr(&ctx).cast_mut().cast(),
+            [42u8].as_ptr(),
+            1,
+            0,
+            1000,
+            index,
+        )
+    };
+    feed(&ctx, 0, true);
+    push(0);
+    assert!(ctx.waiting_for_audio(1000));
+    push(1);
+    assert!(!ctx.waiting_for_audio(1000));
+    assert_eq!(session.snapshot().unwrap().audio_packets(), 2);
+    cfg.exclude_spotify = true;
+    cfg.exclude_sonora = true;
+    session.set_audio(&cfg);
+    push(0); // stale output from the unfiltered desktop
+    assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
+    assert_eq!(ctx.begin_audio(), (3, 3, 1));
+    push(0);
+    assert_eq!(session.snapshot().unwrap().audio_packets(), 2);
+    cfg.audio = 1;
+    session.set_audio(&cfg);
+    assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
+    cfg.separate_audio = false;
+    session.set_audio(&cfg);
+    assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
+    assert_eq!(ctx.begin_audio(), (1, 3, 0));
+    push(0);
+    cfg.exclude_sonora = false;
+    session.set_audio(&cfg);
+    assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
+    assert_eq!(session.stats().1, 1);
 }
 
 #[test]
@@ -612,7 +725,7 @@ fn saved_replay_after_mute_has_system_tone_but_no_mic_tone() {
         ..Default::default()
     };
     let mut session = Session::start(0, &cfg);
-    let measure = |snapshot: Snapshot, name: &str| {
+    let measure = |snapshot: Snapshot, name: &str, track: &str| {
         let path =
             std::env::temp_dir().join(format!("synxclip-tones-{}-{name}.mp4", std::process::id()));
         snapshot.write_mp4(&path).unwrap();
@@ -620,7 +733,7 @@ fn saved_replay_after_mute_has_system_tone_but_no_mic_tone() {
             .args(["-v", "error", "-xerror", "-i"])
             .arg(&path)
             .args([
-                "-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+                "-map", track, "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
             ])
             .output()
             .unwrap();
@@ -664,9 +777,27 @@ fn saved_replay_after_mute_has_system_tone_but_no_mic_tone() {
     assert_eq!(immediate.audio_packets(), 0);
     thread::sleep(Duration::from_secs(2));
     assert!(session.stop());
-    let (system, mic) = measure(before, "before");
+    let (system, mic) = measure(before, "before", "0:a:0");
     assert!(system > 0.05 && mic > 0.05);
-    let (system, mic) = measure(session.snapshot().unwrap(), "after");
+    let (system, mic) = measure(session.snapshot().unwrap(), "after", "0:a:0");
+    assert!(system > 0.05 && mic < 0.005);
+
+    cfg.separate_audio = true;
+    cfg.audio = 3;
+    let mut split = Session::start(0, &cfg);
+    thread::sleep(Duration::from_secs(2));
+    let save = split.pending_save().unwrap();
+    let desktop = save();
+    let voice = split.snapshot().unwrap();
+    cfg.gains[1] = -60;
+    split.set_audio(&cfg);
+    let after = split.snapshot().unwrap();
+    assert!(split.stop());
+    let (system, mic) = measure(desktop, "desktop", "0:a:0");
+    assert!(system > 0.05 && mic < 0.005);
+    let (system, mic) = measure(voice, "voice", "0:a:1");
+    assert!(system < 0.005 && mic > 0.05);
+    let (system, mic) = measure(after, "kept-desktop", "0:a:0");
     assert!(system > 0.05 && mic < 0.005);
 }
 

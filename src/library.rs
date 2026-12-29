@@ -1274,7 +1274,7 @@ fn export(path: &Path, start: f64, duration: f64, exact: bool) -> Result<PathBuf
         "-map",
         "0:v:0",
         "-map",
-        "0:a:0?",
+        "0:a?",
     ]);
     if exact {
         cmd.args([
@@ -1314,6 +1314,7 @@ fn export(path: &Path, start: f64, duration: f64, exact: bool) -> Result<PathBuf
         }
         // Render into the same exclusive temporary file. No change to the
         // original is allowed until validation and publication have succeeded.
+        // Windows rejects separate audio tracks instead of dropping any.
         native::read(path, None, start, None, Some((&tmp, duration))).map(|_| ())
     })
     .and_then(|_| {
@@ -2454,27 +2455,160 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"edited");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
     }
-    #[test]
-    #[ignore = "requires a synthetic replay in SYNXCLIP_TRIM_TEST"]
-    fn windows_trim_without_helpers() {
-        // Repeat the actual production path with neither the user's PATH nor
-        // WinGet aliases available. Environment changes never affect the parent.
-        if std::env::var_os("SYNXCLIP_NO_MEDIA_TOOLS").is_none() {
-            let folder = dir("standalone");
-            let status = Command::new(std::env::current_exe().unwrap())
+    /// Repeats the current test in a child process with neither the user's PATH
+    /// nor WinGet aliases. The child finds `folder` in SYNXCLIP_NO_MEDIA_TOOLS.
+    fn rerun_without_helpers(folder: &Path) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("SYNXCLIP_NO_MEDIA_TOOLS", folder)
+            .env("LOCALAPPDATA", folder)
+            .env("PATH", folder)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    fn audio_tracks(path: &Path) -> Vec<String> {
+        let out = run_media(
+            helper("ffprobe.exe")
                 .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--ignored",
-                    "--nocapture",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=codec_name:stream_tags=handler_name",
+                    "-of",
+                    "csv=p=0",
                 ])
-                .env("SYNXCLIP_NO_MEDIA_TOOLS", "1")
-                .env("LOCALAPPDATA", &folder)
-                .env("PATH", &folder)
+                .arg(path),
+            65536,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+    #[test]
+    #[ignore = "Windows hardware encoder, ffmpeg and ffprobe required"]
+    fn trims_synxclip_split_recording_without_losing_either_track() {
+        let d = dir("split-recording");
+        let src = d.join("game.mp4");
+        let cfg = synxclip::settings::Settings {
+            audio: 3,
+            separate_audio: true,
+            ..Default::default()
+        };
+        let mut session = synxclip::capture::Session::start(0, &cfg);
+        thread::sleep(Duration::from_secs(5));
+        assert!(session.stop());
+        session.snapshot().unwrap().write_mp4(&src).unwrap();
+        let expected = ["aac,Desktop", "aac,Microphone"];
+        assert_eq!(audio_tracks(&src), expected);
+        for exact in [true, false] {
+            let dst = export(&src, 1., 2., exact).unwrap();
+            assert_eq!(audio_tracks(&dst), expected);
+            assert!(
+                Command::new("ffmpeg.exe")
+                    .creation_flags(0x08000000)
+                    .args(["-v", "error", "-xerror", "-i"])
+                    .arg(&dst)
+                    .args(["-map", "0:a", "-f", "null", "-"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and ffprobe"]
+    fn trims_keep_separate_audio_tracks_or_refuse() {
+        if let Some(folder) = std::env::var_os("SYNXCLIP_NO_MEDIA_TOOLS") {
+            let folder = PathBuf::from(folder);
+            for name in ["dual.mp4", "disabled.mp4"] {
+                let src = folder.join(name);
+                assert_eq!(ffprobe(&src, None).duration, 0.);
+                for exact in [true, false] {
+                    let error = export(&src, 0.5, 1., exact).unwrap_err();
+                    assert!(error.contains("FFmpeg is required"), "{name}: {error}");
+                }
+            }
+            let single = export(&folder.join("single.mp4"), 1., 2., true).unwrap();
+            fs::rename(single, folder.join("single-out.mp4")).unwrap();
+            return;
+        }
+        let d = dir("tracks");
+        let (single, dual) = (d.join("single.mp4"), d.join("dual.mp4"));
+        // FFmpeg clears the enabled flag of a track without this disposition.
+        let disabled = d.join("disabled.mp4");
+        for (path, tracks, second) in [(&single, 1, ""), (&dual, 2, "default"), (&disabled, 2, "0")]
+        {
+            let mut cmd = Command::new("ffmpeg.exe");
+            cmd.creation_flags(0x08000000).args(["-v", "error"]);
+            for input in [
+                "testsrc2=size=480x270:rate=30",
+                "sine=frequency=440:sample_rate=48000",
+                "sine=frequency=880:sample_rate=48000",
+            ] {
+                cmd.args(["-f", "lavfi", "-i", input]);
+            }
+            for input in 0..=tracks {
+                cmd.args(["-map", &input.to_string()]);
+            }
+            cmd.args(["-metadata:s:a:0", "handler_name=Desktop"]);
+            if tracks == 2 {
+                cmd.args(["-metadata:s:a:1", "handler_name=Microphone"]);
+                cmd.args(["-disposition:a:0", "default", "-disposition:a:1", second]);
+            }
+            let status = cmd
+                .args(["-t", "6", "-g", "30", "-bf", "0", "-c:v", "libx264"])
+                .args(["-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(path)
                 .status()
                 .unwrap();
             assert!(status.success());
-            return;
+        }
+        let original = fs::read(&dual).unwrap();
+        let names = ["aac,Desktop", "aac,Microphone"];
+        assert_eq!(audio_tracks(&dual), names);
+        for exact in [true, false] {
+            let dst = export(&dual, 1., 3., exact).unwrap();
+            assert_eq!(audio_tracks(&dst), names, "exact {exact}");
+            fs::remove_file(dst).unwrap();
+            let dst = export(&single, 1., 3., exact).unwrap();
+            assert_eq!(audio_tracks(&dst), names[..1], "exact {exact}");
+            fs::remove_file(dst).unwrap();
+        }
+        rerun_without_helpers(&d);
+        assert_eq!(audio_tracks(&d.join("single-out.mp4")).len(), 1);
+        assert_eq!(fs::read(&dual).unwrap(), original);
+        // Windows media components can create their own LOCALAPPDATA
+        // subdirectories. Refused trims must leave no extra media or temp files.
+        let files = fs::read_dir(&d)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| entry.file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            files,
+            ["disabled.mp4", "dual.mp4", "single.mp4", "single-out.mp4"]
+                .map(std::ffi::OsString::from)
+                .into_iter()
+                .collect()
+        );
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    #[ignore = "requires a synthetic replay in SYNXCLIP_TRIM_TEST"]
+    fn windows_trim_without_helpers() {
+        if std::env::var_os("SYNXCLIP_NO_MEDIA_TOOLS").is_none() {
+            return rerun_without_helpers(&dir("standalone"));
         }
         let d = dir("native");
         let src = d.join("Fortnite - Replay-123.mp4");

@@ -1,5 +1,6 @@
 //! One H.264 access unit per callback (Annex B, no frame reordering), optional
-//! raw stereo AAC-LC. Both streams use the same QPC clock in 100 ns units.
+//! raw stereo AAC-LC in one mixed track, or in split desktop and microphone
+//! tracks. All streams use the same QPC clock in 100 ns units.
 use std::{
     collections::VecDeque,
     fs::{self, File},
@@ -16,6 +17,8 @@ const VIDEO_HZ: u32 = 90_000;
 const AUDIO_HZ: u32 = 48_000;
 const MOVIE_HZ: u32 = 1_000;
 const CHUNK: usize = 128;
+const TRACKS: usize = 2;
+const SPLIT_NAMES: [&str; TRACKS] = ["Desktop", "Microphone"];
 
 // Encoded bytes shared by the ring and its snapshots. `live` counts each
 // payload once, until the last owner drops it.
@@ -139,7 +142,9 @@ impl PacketCursor {
 
 pub struct Replay {
     video: Chunks,
-    audio: Chunks,
+    // Mixed audio uses only the first track.
+    audio: [Chunks; TRACKS],
+    split: bool,
     size: (u16, u16),
     max_span: i64,
     limit: usize,
@@ -150,7 +155,8 @@ pub struct Replay {
 pub struct Snapshot {
     video: Chunks,
     // Can hold packets outside the video span. Read it through `sound`.
-    audio: Chunks,
+    audio: [Chunks; TRACKS],
+    split: bool,
     size: (u16, u16),
 }
 
@@ -158,7 +164,8 @@ impl Replay {
     pub fn new(seconds: u32, byte_limit: usize) -> Self {
         Self {
             video: Chunks::default(),
-            audio: Chunks::default(),
+            audio: Default::default(),
+            split: false,
             size: (0, 0),
             max_span: i64::from(seconds) * SECOND,
             limit: byte_limit,
@@ -196,7 +203,7 @@ impl Replay {
 
     fn reset(&mut self) {
         self.video.clear();
-        self.audio.clear();
+        self.audio.iter_mut().for_each(Chunks::clear);
         self.used = 0;
     }
 
@@ -254,23 +261,49 @@ impl Replay {
     /// Mixed AAC cannot be separated after encoding. Preserve the video and
     /// let the next audio track start at its own timestamp.
     pub(crate) fn discard_audio(&mut self) {
-        while !self.audio.is_empty() {
-            self.used -= self.audio.pop_front();
+        for index in 0..TRACKS {
+            self.discard_track(index);
+        }
+    }
+
+    pub(crate) fn discard_track(&mut self, index: usize) {
+        let Some(track) = self.audio.get_mut(index) else {
+            return;
+        };
+        while !track.is_empty() {
+            self.used -= track.pop_front();
+        }
+    }
+
+    /// Mixed and split packets cannot share a track, so a change drops the
+    /// buffered audio. The caller must reject late output of the old encoders.
+    pub(crate) fn set_split(&mut self, split: bool) {
+        if self.split != split {
+            self.discard_audio();
+            self.split = split;
         }
     }
 
     pub fn audio(&mut self, data: &[u8], pts: i64, dur: i64) {
-        if data.is_empty()
+        self.audio_track(0, data, pts, dur);
+    }
+
+    /// Split audio: 0 is the desktop and 1 is the microphone. Mixed audio
+    /// accepts only 0.
+    pub(crate) fn audio_track(&mut self, index: usize, data: &[u8], pts: i64, dur: i64) {
+        let tracks = if self.split { TRACKS } else { 1 };
+        if index >= tracks
+            || data.is_empty()
             || data.len() > self.limit
             || self.video.first().is_none_or(|v| pts < v.pts)
             // A stalled video feed must not accumulate unbounded future audio.
             || self.video.last().is_none_or(|v| pts.saturating_sub(v.end()) > 2 * SECOND)
-            || self.audio.last().is_some_and(|p| pts <= p.pts)
+            || self.audio[index].last().is_some_and(|p| pts <= p.pts)
         {
             return;
         }
         let packet = self.packet(data, pts, dur, true);
-        self.audio.push(packet, false);
+        self.audio[index].push(packet, false);
         self.used += data.len();
         self.trim();
     }
@@ -293,14 +326,16 @@ impl Replay {
             };
             // Audio chunks do not align with GOPs. A chunk that straddles the
             // new start stays, and stays counted, until all of it is too old.
-            while self.audio.front().last().is_some_and(|p| p.pts < start) {
-                self.used -= self.audio.pop_front();
+            for track in &mut self.audio {
+                while track.front().last().is_some_and(|p| p.pts < start) {
+                    self.used -= track.pop_front();
+                }
             }
         }
     }
 
-    // Called under the recorder lock. Copies chunk references and two short
-    // tails. The save worker walks the packets later, without the lock.
+    // Called under the recorder lock. Copies chunk references and three
+    // short tails. The save worker walks the packets later, without the lock.
     // When the writer is stalled, the previous snapshot can keep a full
     // ring's worth of old packets alive. Check before taking another owner.
     pub(crate) fn snapshot_for_save(&self, queued: bool) -> Result<Snapshot, String> {
@@ -317,21 +352,27 @@ impl Replay {
         Ok(Snapshot {
             video: self.video.clone(),
             audio: self.audio.clone(),
+            split: self.split,
             size: self.size,
         })
     }
 
     // The AAC transform trails the video encoder. A save retains its original
     // video boundary and can append only the late packets from this session.
+    // A layout change gives the tracks a new meaning, so nothing is appended.
     pub fn finish_audio(&self, saved: &mut Snapshot) {
-        let end = saved.video_end();
-        let after = saved
-            .audio
-            .last()
-            .map_or(i64::MIN, |a| a.pts.saturating_add(1))
-            .max(saved.video_start());
-        for packet in self.audio.iter_from(after).take_while(|a| a.pts < end) {
-            saved.audio.push(packet.clone(), false);
+        if self.split != saved.split {
+            return;
+        }
+        let (start, end) = (saved.video_start(), saved.video_end());
+        for (track, late) in saved.audio.iter_mut().zip(&self.audio) {
+            let after = track
+                .last()
+                .map_or(i64::MIN, |a| a.pts.saturating_add(1))
+                .max(start);
+            for packet in late.iter_from(after).take_while(|a| a.pts < end) {
+                track.push(packet.clone(), false);
+            }
         }
     }
 }
@@ -423,6 +464,10 @@ struct Track {
     duration: u32,
     delay: u32,
     hz: u32,
+    // Set by `mux`: 1 is video, 2 is the first nonempty audio track.
+    id: u32,
+    group: u16,
+    name: &'static str,
 }
 
 fn ticks(time: i64, hz: u32) -> Io<u32> {
@@ -596,12 +641,14 @@ impl Boxes {
         let (width, height) = avc.map_or((0, 0), |a| a.size);
         self.atom(b"trak", |b| {
             b.atom(b"tkhd", |b| {
-                b.u32(7);
+                // Only the first audio track is enabled, so it is the default.
+                b.u32(if t.id <= 2 { 7 } else { 6 });
                 b.raw(&[0; 8]);
-                b.u32(if video { 1 } else { 2 });
+                b.u32(t.id);
                 b.u32(0);
                 b.u32(t.end());
-                b.raw(&[0; 12]);
+                b.raw(&[0; 10]);
+                b.u16(t.group);
                 b.u16(if video { 0 } else { 256 });
                 b.u16(0);
                 b.matrix();
@@ -633,7 +680,9 @@ impl Boxes {
                 b.atom(b"hdlr", |b| {
                     b.raw(&[0; 8]);
                     b.raw(if video { b"vide" } else { b"soun" });
-                    b.raw(&[0; 13]);
+                    b.raw(&[0; 12]);
+                    b.raw(t.name.as_bytes());
+                    b.raw(&[0]);
                 });
                 b.atom(b"minf", |b| {
                     if video {
@@ -668,15 +717,15 @@ impl Snapshot {
     fn frames(&self) -> impl Iterator<Item = &Packet> {
         self.video.iter_from(i64::MIN)
     }
-    fn sound(&self) -> impl Iterator<Item = &Packet> {
+    fn sound(&self, index: usize) -> impl Iterator<Item = &Packet> {
         let end = self.video_end();
-        self.audio
+        self.audio[index]
             .iter_from(self.video_start())
             .take_while(move |p| p.pts < end)
     }
     #[cfg(test)]
     pub(crate) fn audio_packets(&self) -> usize {
-        self.sound().count()
+        (0..TRACKS).map(|index| self.sound(index).count()).sum()
     }
     fn mux(self, file: File) -> Io<()> {
         use std::io::{Seek, SeekFrom};
@@ -684,7 +733,18 @@ impl Snapshot {
         let config = first.data.clone();
         let avc = Avc::from_first(&config, self.size)?;
         let mut v = Track::new(self.frames(), VIDEO_HZ, first.pts)?;
-        let mut a = Track::new(self.sound(), AUDIO_HZ, first.pts)?;
+        v.id = 1;
+        let mut a = [
+            Track::new(self.sound(0), AUDIO_HZ, first.pts)?,
+            Track::new(self.sound(1), AUDIO_HZ, first.pts)?,
+        ];
+        if self.split {
+            for (track, name) in a.iter_mut().zip(SPLIT_NAMES) {
+                track.name = name;
+                // Alternates: a player plays one of them at a time.
+                track.group = 1;
+            }
+        }
         let mut out = BufWriter::with_capacity(256 * 1024, file);
         let mut header = Boxes::default();
         header.atom(b"ftyp", |b| {
@@ -700,48 +760,61 @@ impl Snapshot {
         let mut pos = mdat + 16;
         let (start, end) = (self.video_start(), self.video_end());
         let mut frames = PacketCursor::new(self.video);
-        let mut samples = PacketCursor::new(self.audio);
-        while samples.peek().is_some_and(|p| p.pts < start) {
-            samples.advance();
+        let mut samples = self.audio.map(PacketCursor::new);
+        for cursor in &mut samples {
+            while cursor.peek().is_some_and(|p| p.pts < start) {
+                cursor.advance();
+            }
         }
         loop {
-            let sound = samples.peek().filter(|p| p.pts < end);
+            let sound = samples
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cursor)| Some((index, cursor.peek()?)))
+                .filter(|(_, p)| p.pts < end)
+                .min_by_key(|(_, p)| p.pts);
             if let Some(frame) = frames
                 .peek()
-                .filter(|p| sound.is_none_or(|q| p.pts <= q.pts))
+                .filter(|p| sound.is_none_or(|(_, q)| p.pts <= q.pts))
             {
                 let size = avc.sample(&mut out, frame)?;
                 v.samples.push((pos, size));
                 pos += u64::from(size);
                 frames.advance();
-            } else if let Some(sample) = sound {
+            } else if let Some((index, sample)) = sound {
                 let size =
                     u32::try_from(sample.data.len()).map_err(|_| invalid("Large AAC sample"))?;
                 out.write_all(&sample.data)?;
-                a.samples.push((pos, size));
+                a[index].samples.push((pos, size));
                 pos += u64::from(size);
-                samples.advance();
+                samples[index].advance();
             } else {
                 break;
             }
         }
         drop((frames, samples));
+        let mut next_id = 2;
+        for track in a.iter_mut().filter(|t| !t.samples.is_empty()) {
+            track.id = next_id;
+            next_id += 1;
+        }
+        let duration = a.iter().map(Track::end).fold(v.end(), u32::max);
         let mut meta = Boxes::default();
         meta.atom(b"moov", |b| {
             b.atom(b"mvhd", |b| {
                 b.raw(&[0; 12]);
                 b.u32(MOVIE_HZ);
-                b.u32(v.end().max(a.end()));
+                b.u32(duration);
                 b.u32(65536);
                 b.u16(256);
                 b.raw(&[0; 10]);
                 b.matrix();
                 b.raw(&[0; 24]);
-                b.u32(3);
+                b.u32(next_id);
             });
             b.track(&v, Some(&avc));
-            if !a.samples.is_empty() {
-                b.track(&a, None);
+            for track in a.iter().filter(|t| !t.samples.is_empty()) {
+                b.track(track, None);
             }
         });
         drop(config);
@@ -862,7 +935,7 @@ mod tests {
         push(&mut r, 3, true);
         push(&mut r, 4, false);
         assert_eq!(r.seconds(), 2.0);
-        assert!(r.audio.is_empty());
+        assert!(r.audio[0].is_empty());
         assert_eq!(s.audio_packets(), 1);
         assert_eq!(r.bytes(), KEY.len() + DELTA.len());
         assert_eq!(r.video.first().unwrap().pts, 3 * SECOND);
@@ -886,7 +959,7 @@ mod tests {
         r.finish_audio(&mut saved);
         r.finish_audio(&mut saved);
         assert_eq!(saved.frames().count(), 1);
-        let audio: Vec<&[u8]> = saved.sound().map(|p| &p.data[..]).collect();
+        let audio: Vec<&[u8]> = saved.sound(0).map(|p| &p.data[..]).collect();
         assert_eq!(audio, [&[1u8][..], &[2u8][..]]);
     }
 
@@ -942,8 +1015,8 @@ mod tests {
         }
         // Video covers 7 s to 11 s. Audio has reached 10 s so far.
         let mut saved = r.snapshot().unwrap();
-        assert!(r.audio.first().unwrap().pts < 7 * SECOND);
-        assert_eq!(saved.sound().next().unwrap().pts, 7 * SECOND);
+        assert!(r.audio[0].first().unwrap().pts < 7 * SECOND);
+        assert_eq!(saved.sound(0).next().unwrap().pts, 7 * SECOND);
         assert_eq!(saved.audio_packets(), 150);
         push(&mut r, 11, true);
         for i in 500..600 {
@@ -953,11 +1026,11 @@ mod tests {
         r.finish_audio(&mut saved);
         assert!(
             saved
-                .sound()
+                .sound(0)
                 .map(|p| p.pts)
                 .eq((350..550).map(|i| i * step))
         );
-        let track = Track::new(saved.sound(), AUDIO_HZ, saved.video_start()).unwrap();
+        let track = Track::new(saved.sound(0), AUDIO_HZ, saved.video_start()).unwrap();
         assert_eq!(track.delay, 0);
         assert_eq!(track.duration, 4 * AUDIO_HZ);
         drop(saved);
@@ -1034,7 +1107,7 @@ mod tests {
         r.audio(&[7], SECOND / 4, 213333);
         let s = r.snapshot().unwrap();
         let v = Track::new(s.frames(), VIDEO_HZ, 0).unwrap();
-        let a = Track::new(s.sound(), AUDIO_HZ, 0).unwrap();
+        let a = Track::new(s.sound(0), AUDIO_HZ, 0).unwrap();
         assert_eq!(v.runs, [(1, 270000), (1, 90000)]);
         assert_eq!(a.delay, 250);
         assert_eq!(a.duration, 1024);
@@ -1056,5 +1129,220 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep");
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
+    }
+
+    fn u32_at(data: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes(data[at..at + 4].try_into().unwrap())
+    }
+
+    // Bodies of every `kind` box, also inside the container boxes.
+    fn boxes<'a>(mut data: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+        let mut found = Vec::new();
+        while !data.is_empty() {
+            let (head, len) = match u32_at(data, 0) as usize {
+                1 => (
+                    16,
+                    u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize,
+                ),
+                len => (8, len),
+            };
+            let (name, body) = (&data[4..8], &data[head..len]);
+            if name == kind {
+                found.push(body);
+            } else if [b"moov", b"trak", b"edts", b"mdia", b"minf", b"stbl"]
+                .iter()
+                .any(|c| c.as_slice() == name)
+            {
+                found.extend(boxes(body, kind));
+            }
+            data = &data[len..];
+        }
+        found
+    }
+
+    struct Parsed {
+        id: u32,
+        flags: u32,
+        group: u16,
+        name: String,
+        // Leading empty edit in milliseconds.
+        delay: u32,
+        samples: Vec<(usize, Vec<u8>)>,
+    }
+
+    // Writes a snapshot, then reads the next track ID and every track back.
+    fn muxed(saved: Snapshot, name: &str) -> (u32, Vec<Parsed>) {
+        let path = std::env::temp_dir().join(format!("clip-{name}-{}.mp4", std::process::id()));
+        saved.write_mp4(&path).unwrap();
+        let file = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let tracks = boxes(&file, b"trak")
+            .into_iter()
+            .map(|trak| {
+                let one = |kind| boxes(trak, kind)[0];
+                let (tkhd, hdlr) = (one(b"tkhd"), one(b"hdlr"));
+                let (co64, stsz) = (one(b"co64"), one(b"stsz"));
+                let samples = (0..u32_at(co64, 4) as usize).map(|i| {
+                    let at = u32_at(co64, 12 + i * 8) as usize;
+                    let size = u32_at(stsz, 12 + i * 4) as usize;
+                    (at, file[at..at + size].to_vec())
+                });
+                Parsed {
+                    id: u32_at(tkhd, 12),
+                    flags: u32_at(tkhd, 0),
+                    group: u32_at(tkhd, 32) as u16,
+                    name: String::from_utf8(hdlr[24..hdlr.len() - 1].to_vec()).unwrap(),
+                    delay: boxes(trak, b"elst").first().map_or(0, |e| u32_at(e, 8)),
+                    samples: samples.collect(),
+                }
+            })
+            .collect();
+        (u32_at(boxes(&file, b"mvhd")[0], 96), tracks)
+    }
+
+    #[test]
+    fn split_tracks_are_named_timed_and_interleaved() {
+        let mut r = Replay::new(30, 4096);
+        r.set_split(true);
+        push(&mut r, 0, true);
+        push(&mut r, 1, false);
+        r.audio_track(1, &[20], SECOND / 4, SECOND);
+        r.audio_track(1, &[21, 21], 5 * SECOND / 4, SECOND / 2);
+        r.audio_track(0, &[10], 0, SECOND);
+        r.audio_track(0, &[11], SECOND, SECOND);
+        r.audio_track(TRACKS, &[99], SECOND, SECOND);
+        let saved = r.snapshot().unwrap();
+        assert_eq!(saved.audio_packets(), 4);
+        let (next, tracks) = muxed(saved, "split");
+        assert_eq!(next, 4);
+        let heads: Vec<_> = tracks
+            .iter()
+            .map(|t| (t.id, t.flags, t.group, t.name.as_str(), t.delay))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                (1, 7, 0, "", 0),
+                (2, 7, 1, "Desktop", 0),
+                (3, 6, 1, "Microphone", 250),
+            ]
+        );
+        let media = |t: &Parsed| t.samples.iter().map(|s| s.1.clone()).collect::<Vec<_>>();
+        assert_eq!(media(&tracks[1]), [vec![10], vec![11]]);
+        assert_eq!(media(&tracks[2]), [vec![20], vec![21, 21]]);
+        let mut order: Vec<_> = tracks
+            .iter()
+            .flat_map(|t| t.samples.iter().map(|s| (s.0, t.id)))
+            .collect();
+        order.sort();
+        assert!(order.iter().map(|o| o.1).eq([1, 2, 3, 1, 2, 3]));
+    }
+
+    #[test]
+    fn microphone_alone_is_the_default_track() {
+        let mut r = Replay::new(30, 4096);
+        r.set_split(true);
+        push(&mut r, 0, true);
+        r.audio_track(1, &[1], 0, SECOND);
+        let (next, tracks) = muxed(r.snapshot().unwrap(), "microphone");
+        assert_eq!((next, tracks.len()), (3, 2));
+        assert_eq!((tracks[1].id, tracks[1].flags), (2, 7));
+        assert_eq!(tracks[1].name, "Microphone");
+    }
+
+    #[test]
+    fn mixed_audio_stays_one_unnamed_track() {
+        let mut r = Replay::new(30, 4096);
+        push(&mut r, 0, true);
+        r.audio(&[1], 0, SECOND);
+        r.audio_track(1, &[2], 0, SECOND);
+        assert_eq!(r.bytes(), KEY.len() + 1);
+        let (next, tracks) = muxed(r.snapshot().unwrap(), "mixed");
+        assert_eq!((next, tracks.len()), (3, 2));
+        let sound = &tracks[1];
+        assert_eq!((sound.id, sound.flags, sound.group), (2, 7, 0));
+        assert_eq!(sound.name, "");
+    }
+
+    #[test]
+    fn layout_change_drops_audio_and_keeps_video() {
+        let mut r = Replay::new(30, 4096);
+        push(&mut r, 0, true);
+        r.audio(&[1], 0, SECOND / 2);
+        r.set_split(false);
+        let mut saved = r.snapshot().unwrap();
+        assert_eq!(saved.audio_packets(), 1);
+        r.set_split(true);
+        assert_eq!((r.bytes(), r.seconds()), (KEY.len(), 1.));
+        // The saved mixed track must not receive desktop-only packets.
+        r.audio_track(0, &[2], SECOND / 2, SECOND / 2);
+        r.audio_track(1, &[3], SECOND / 2, SECOND / 2);
+        r.finish_audio(&mut saved);
+        assert_eq!(saved.audio_packets(), 1);
+        r.discard_track(1);
+        r.discard_track(TRACKS);
+        let left = r.snapshot().unwrap();
+        assert_eq!((left.sound(0).count(), left.sound(1).count()), (1, 0));
+        r.audio_track(1, &[4], SECOND / 2, SECOND / 2);
+        r.discard_audio();
+        assert_eq!((r.bytes(), r.seconds()), (KEY.len(), 1.));
+        drop((saved, left));
+        assert_eq!(r.retained_bytes(), r.bytes());
+    }
+
+    #[test]
+    fn late_audio_finishes_each_split_track() {
+        let mut r = Replay::new(30, 4096);
+        r.set_split(true);
+        push(&mut r, 0, true);
+        r.audio_track(0, &[1], 0, SECOND / 2);
+        let mut saved = r.snapshot().unwrap();
+        push(&mut r, 1, false);
+        r.audio_track(0, &[2], SECOND / 2, SECOND / 2);
+        r.audio_track(0, &[3], SECOND, SECOND / 2);
+        r.audio_track(1, &[4], SECOND / 4, SECOND / 2);
+        r.audio_track(1, &[5], SECOND, SECOND / 2);
+        r.finish_audio(&mut saved);
+        r.finish_audio(&mut saved);
+        let bytes = |i| saved.sound(i).map(|p| p.data[0]).collect::<Vec<_>>();
+        assert_eq!(bytes(0), [1, 2]);
+        assert_eq!(bytes(1), [4]);
+    }
+
+    #[test]
+    fn split_tracks_share_the_memory_cap() {
+        let limit = 2 * (KEY.len() + 200);
+        let mut r = Replay::new(30, limit);
+        r.set_split(true);
+        for n in 0..200 {
+            push(&mut r, n, true);
+            for half in 0..2 {
+                let pts = n * SECOND + half * SECOND / 2;
+                r.audio_track(0, &[1; 50], pts, SECOND / 2);
+                r.audio_track(1, &[2; 50], pts, SECOND / 2);
+                assert!(r.bytes() <= limit);
+                assert_eq!(r.retained_bytes(), r.bytes());
+            }
+        }
+        let held: usize = std::iter::once(&r.video)
+            .chain(&r.audio)
+            .flat_map(|track| track.iter_from(i64::MIN))
+            .map(|p| p.data.len())
+            .sum();
+        assert_eq!(r.bytes(), held);
+    }
+
+    #[test]
+    fn stopped_microphone_leaves_the_ring() {
+        let mut r = Replay::new(3, 4096);
+        r.set_split(true);
+        push(&mut r, 0, true);
+        r.audio_track(1, &[2; 50], 0, SECOND);
+        for n in 1..10 {
+            push(&mut r, n, true);
+            r.audio_track(0, &[1], n * SECOND, SECOND);
+        }
+        assert!(r.audio[1].is_empty());
+        assert!(!r.audio[0].is_empty());
     }
 }
