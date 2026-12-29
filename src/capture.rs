@@ -6,8 +6,8 @@ use std::{
     ffi::{CStr, c_char, c_void},
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -44,7 +44,8 @@ struct Context {
     frames: AtomicU64,
     audio: AtomicU64,
     gains: AtomicU64,
-    preview_enabled: AtomicBool,
+    preview_fps: AtomicU8,
+    preview_ready: OnceLock<Box<dyn Fn() + Send + Sync>>,
     preview: Mutex<Option<Vec<u8>>>,
 }
 // Each native invocation owns an Arc for the entire blocking call. No callback outlives that call.
@@ -64,7 +65,8 @@ extern "C" fn status(ctx: *mut c_void, msg: *const c_char) {
 // the game frame. One slot bounds memory even when the UI is slow.
 extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
     let c = unsafe { &*ctx.cast::<Context>() };
-    if !c.preview_enabled.load(Ordering::Relaxed) {
+    let fps = c.preview_fps.load(Ordering::Relaxed);
+    if fps == 0 {
         return 0;
     }
     if !ptr.is_null()
@@ -80,8 +82,12 @@ extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
             });
         }
         *slot = Some(bytes);
+        drop(slot);
+        if let Some(ready) = c.preview_ready.get() {
+            ready();
+        }
     }
-    1
+    i32::from(fps)
 }
 extern "C" fn video(
     ctx: *mut c_void,
@@ -143,12 +149,12 @@ impl Session {
     pub fn start(hwnd: usize, s: &Settings) -> Self {
         Self::spawn(hwnd, s, false)
     }
-    pub fn window_preview(hwnd: usize) -> Self {
+    pub fn window_preview(hwnd: usize, fps: u8) -> Self {
         assert!(hwnd != 0 && hwnd != usize::MAX);
         Self::spawn(
             hwnd,
             &Settings {
-                fps: 2,
+                fps: i32::from(fps),
                 audio: 0,
                 ..Settings::default()
             },
@@ -163,7 +169,8 @@ impl Session {
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
             gains: AtomicU64::new(levels(s.gains)),
-            preview_enabled: AtomicBool::new(preview_only),
+            preview_fps: AtomicU8::new(0),
+            preview_ready: OnceLock::new(),
             preview: Mutex::new(None),
         });
         let mut threads = Vec::new();
@@ -222,10 +229,16 @@ impl Session {
     pub fn note(&self) -> String {
         self.ctx.note.lock().unwrap().clone()
     }
-    pub fn take_preview(&self, enabled: bool) -> Option<Vec<u8>> {
-        self.ctx.preview_enabled.store(enabled, Ordering::Relaxed);
+    pub fn configure_preview(&self, fps: u8, ready: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
+        self.ctx.preview_ready.get_or_init(ready);
+        self.ctx.preview_fps.store(fps, Ordering::Relaxed);
+        if fps == 0 {
+            self.ctx.preview.lock().unwrap().take();
+        }
+    }
+    pub fn take_preview(&self, deliver: bool) -> Option<Vec<u8>> {
         let mut data = self.ctx.preview.lock().unwrap().take()?;
-        if !enabled {
+        if !deliver {
             return None;
         }
         for px in data.as_chunks_mut::<4>().0 {
@@ -320,18 +333,26 @@ fn live_previews_are_opt_in_and_stop() {
     let mut s = Session::start(0, &Settings::default());
     thread::sleep(Duration::from_millis(650));
     assert!(s.take_preview(true).is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.configure_preview(30, || {
+        Box::new(move || {
+            let _ = tx.send(());
+        })
+    });
     let mut frames = vec![];
     let start = Instant::now();
-    while frames.len() < 2 && start.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(60));
+    while frames.len() < 12 && start.elapsed() < Duration::from_secs(4) {
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("preview ready");
         if let Some(frame) = s.take_preview(true) {
             frames.push(frame);
         }
     }
-    assert_eq!(frames.len(), 2, "{}", s.note());
+    assert_eq!(frames.len(), 12, "{}", s.note());
+    assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(frames[0].len(), 640 * 360 * 4);
     assert_ne!(&frames[0][..4], &frames[1][..4]);
-    s.take_preview(false);
+    s.configure_preview(0, || unreachable!());
     thread::sleep(Duration::from_millis(700));
     assert!(s.take_preview(true).is_none());
     assert!(s.stop());

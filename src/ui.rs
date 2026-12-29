@@ -6,6 +6,7 @@ use crate::{
 use rune::{AppHandle, Color, Cx, El, Family, ScrollSpec, TextStyle, Tx, col, el, hex, row, text};
 use std::sync::mpsc::Sender;
 use synxclip::settings::{self, Settings};
+mod filmstrip;
 const WHITE: &str = "#f5f5f5";
 const GREY: &str = "#909090";
 const DIM: &str = "#565656";
@@ -22,7 +23,7 @@ pub struct Model {
     toast: Option<(String, std::time::Instant)>,
     pub library: Library,
     pub live: Option<rune::Pixels>,
-    recent: std::collections::VecDeque<(std::time::Instant, rune::Pixels)>,
+    recent: filmstrip::Filmstrip,
     pub show_clip: bool,
     pub catalog: Vec<crate::catalog::Game>,
     catalog_request: u64,
@@ -170,23 +171,9 @@ impl Model {
         {
             return;
         }
-        let now = std::time::Instant::now();
-        if self.status.active
-            && self.recent.back().is_none_or(|(t, _)| {
-                t.elapsed().as_secs_f64() >= (self.applied.seconds as f64 / 30.).max(0.9)
-            })
-        {
-            let mut small = Vec::with_capacity(80 * 45 * 4);
-            for row in rgba.as_chunks::<{ 640 * 4 }>().0.iter().skip(4).step_by(8) {
-                for px in row.as_chunks::<4>().0.iter().skip(4).step_by(8) {
-                    small.extend_from_slice(px);
-                }
-            }
+        if self.status.active && self.page == 0 && !self.status.minimized {
             self.recent
-                .push_back((now, rune::Pixels::from_rgba(80, 45, small)));
-            while self.recent.len() > 34 {
-                self.recent.pop_front();
-            }
+                .sample(std::time::Instant::now(), self.applied.seconds, &rgba);
         }
         self.live = Some(rune::Pixels::from_rgba(640, 360, rgba));
     }
@@ -237,6 +224,9 @@ impl Model {
             || old.hide_idle_preview != self.applied.hide_idle_preview
         {
             self.update_preview();
+        }
+        if old.seconds != self.applied.seconds {
+            self.recent.clear();
         }
         if old.keys != self.applied.keys {
             let _ = self.tx.send(Command::Bind(self.applied.keys));
@@ -437,7 +427,13 @@ pub fn timeline(s: &Model, w: f32) -> El {
     } else {
         length
     };
-    let progress = (s.status.seconds / length as f64).clamp(0., 1.) as f32;
+    // With a live feed the strip itself shows history. A second moving edge
+    // would jump backward every time the encoder evicts a whole keyframe group.
+    let progress = if s.live.is_some() {
+        0.
+    } else {
+        (s.status.seconds / length as f64).clamp(0., 1.) as f32
+    };
     let note = if s.status.active {
         format!("Save last {:.0} seconds", s.status.seconds)
     } else if s.status.waiting {
@@ -445,25 +441,7 @@ pub fn timeline(s: &Model, w: f32) -> El {
     } else {
         "Replay is off".into()
     };
-    let mut film = el().absolute(0., 4.).size(track, 40.).clip_rounded(6.);
-    let now = std::time::Instant::now();
-    for (i, (when, px)) in s.recent.iter().enumerate() {
-        let age = now.duration_since(*when).as_secs_f32();
-        let next = s
-            .recent
-            .get(i + 1)
-            .map_or(0., |(t, _)| now.duration_since(*t).as_secs_f32());
-        let left = (1. - age / length as f32).max(1. - progress) * track;
-        let next = next.max(age - (length as f32 / 30.).max(1.) * 1.6);
-        let right = (1. - next / length as f32) * track;
-        if right > left {
-            film = film.child(
-                el().absolute(left, 0.)
-                    .size(right - left, 40.)
-                    .pixels_fit(px, rune::SurfaceFit::Fill),
-            );
-        }
-    }
+    let film = s.recent.view(track, length);
     col()
         .absolute(40., 390.)
         .size(track, 75.)
@@ -616,13 +594,17 @@ pub fn live_image(s: &Model, w: f32) -> El {
             .gap(20.)
             .child(el().grow(1.))
             .child(txt(hint, 12., GREY))
-            .child(library::button("live-action", &label, 210., true, |m| {
-                if m.status.active {
-                    m.save_clip()
-                } else if !m.busy() {
-                    m.toggle()
-                }
-            })),
+            .child(
+                library::button("live-action", &label, 210., true, |m| {
+                    if m.status.active {
+                        m.save_clip()
+                    } else if !m.busy() {
+                        m.toggle()
+                    }
+                })
+                .press_scale(0.97)
+                .press_motion(filmstrip::PRESS, filmstrip::PRESS),
+            ),
     )
 }
 fn switch(key: &str, on: bool, f: impl Fn(&mut Model) + 'static) -> El {
@@ -872,7 +854,14 @@ pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
     {
         s.library.ensure_poster();
     }
-    let mut changed = false;
+    let mut changed = s.status.active
+        && !s.status.minimized
+        && s.preview_demand.timeline
+        && s.preview_demand.preview
+        && s.handle
+            .as_ref()
+            .is_some_and(|h| h.is_visible() && h.is_minimized() != Some(true))
+        && s.recent.tick(tx);
     if let Some((_, start)) = &s.toast {
         let left = std::time::Duration::from_secs(3).saturating_sub(start.elapsed());
         if left.is_zero() {
@@ -885,6 +874,7 @@ pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
     (s.page == 0 && s.library.tick(tx)) || changed
 }
 pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
+    s.recent.reduce_motion.set(cx.is_reduced_motion());
     let (w, h) = cx.window_size();
     let mut root = el()
         .w_full()

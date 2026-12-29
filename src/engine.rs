@@ -35,6 +35,7 @@ pub enum Command {
     Arm(Settings),
     Preview(Option<Settings>),
     Demand(Demand),
+    FrameReady,
     Apply(Settings),
     #[cfg(test)]
     TestHotkey,
@@ -132,11 +133,13 @@ fn run_in(
     let mut demand = Demand::default();
     let mut retry = false;
     let mut idle: Option<Session> = None;
+    let mut idle_rate = 0;
     let mut declined = None;
     let mut writer: Option<thread::JoinHandle<()>> = None;
     let mut previous = Status::default();
     let mut last_indicator = ReplayIndicator::Off;
     let preview_queued = Arc::new(AtomicBool::new(false));
+    let mut last_check = std::time::Instant::now();
     loop {
         let cmd =
             if session.is_some() || (demand.preview && preview_cfg.is_some()) || armed.is_some() {
@@ -165,6 +168,28 @@ fn run_in(
                     Err(_) => break,
                 }
             };
+        // A frame wakes the worker only when the one-slot mailbox goes from
+        // empty to full. Do not re-query the game process on every video frame.
+        if matches!(cmd, Some(Command::FrameReady)) {
+            let visible = ui.is_visible() && ui.is_minimized() != Some(true);
+            let deliver =
+                visible && demand.wants(state.source()) && !preview_queued.load(Ordering::Acquire);
+            if let Some(s) = session.as_ref().or(idle.as_ref())
+                && let Some(data) = s.take_preview(deliver)
+            {
+                let target = state.source().to_owned();
+                preview_queued.store(true, Ordering::Release);
+                let queued = preview_queued.clone();
+                ui.update(move |m, _| {
+                    m.preview(&target, data);
+                    queued.store(false, Ordering::Release);
+                });
+            }
+            if visible && last_check.elapsed() < Duration::from_millis(500) {
+                continue;
+            }
+        }
+        last_check = std::time::Instant::now();
         // Some games acquire their title just after the foreground event.
         retry = matches!(cmd, Some(Command::Foreground));
         let mut discover = cmd.is_none() && session.is_none() && armed.is_some();
@@ -342,13 +367,18 @@ fn run_in(
         }
         let visible = ui.is_visible() && ui.is_minimized() != Some(true);
         let preview_visible = visible && demand.preview;
+        let rate = if demand.timeline { 30 } else { 2 };
         if !preview_visible || armed.is_some() {
             idle = None;
             state.preview_target.clear();
         } else if let Some(cfg) = &preview_cfg {
             if let Some(s) = &idle {
                 let alive = windows::still_target(s.hwnd, &state.preview_target);
-                if s.finished() || !alive || !demand.wants(&state.preview_target) {
+                if s.finished()
+                    || !alive
+                    || idle_rate != rate
+                    || !demand.wants(&state.preview_target)
+                {
                     // Don't repeatedly reopen a source closed by Windows.
                     if alive && s.finished() {
                         declined = Some(s.hwnd);
@@ -364,7 +394,8 @@ fn run_in(
             {
                 declined = None;
                 state.preview_target = path;
-                idle = Some(Session::window_preview(hwnd));
+                idle_rate = rate;
+                idle = Some(Session::window_preview(hwnd, rate));
             }
         }
         state.preview_error = declined.is_some() && preview_visible && armed.is_none();
@@ -394,20 +425,14 @@ fn run_in(
             state.height = 0;
         }
         if let Some(s) = session.as_ref().or(idle.as_ref()) {
-            // Bound the cross-thread UI queue too, even during a blocking dialog.
             let wanted =
                 visible && !state.source().as_os_str().is_empty() && demand.wants(state.source());
-            if (!wanted || !preview_queued.load(Ordering::Acquire))
-                && let Some(data) = s.take_preview(wanted)
-            {
-                let target = state.source().to_owned();
-                preview_queued.store(true, Ordering::Release);
-                let queued = preview_queued.clone();
-                ui.update(move |m, _| {
-                    m.preview(&target, data);
-                    queued.store(false, Ordering::Release);
-                });
-            }
+            s.configure_preview(if wanted { rate } else { 0 }, || {
+                let tx = tx.clone();
+                Box::new(move || {
+                    let _ = tx.send(Command::FrameReady);
+                })
+            });
         }
         if (state.note != previous.note && !state.active && !state.note.is_empty())
             || (state.result != previous.result && state.result.starts_with("Save failed"))

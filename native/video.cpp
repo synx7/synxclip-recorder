@@ -224,7 +224,8 @@ struct Session {
         if (!preview || desktop() || monitor_failed) return;
         auto& m = monitor;
         if (!m.pending && now < next_preview) return;
-        if (!preview(ctx, nullptr, 0)) {
+        const int rate = preview(ctx, nullptr, 0);
+        if (rate <= 0) {
             m = {};
             next_preview = now + second / 4;
             return;
@@ -237,16 +238,19 @@ struct Session {
                 context->Unmap(m.staging.get(), 0);
                 m.pending = false;
             }
-            return;
+            if (m.pending || now < next_preview) return;
         }
         if (!bgra) return;
-        next_preview = now + second / 2;
+        // Keep a steady phase despite small capture jitter. Never catch up
+        // missed samples with a burst after a stall or a minimized window.
+        const auto period = second / rate;
+        next_preview = now - next_preview > period ? now + period : next_preview + period;
         try {
             constexpr UINT width = 640, height = 360;
             if (!m.processor) {
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC d{};
                 d.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-                d.InputFrameRate = d.OutputFrameRate = {2,1};
+                d.InputFrameRate = d.OutputFrameRate = {UINT(rate),1};
                 d.InputWidth = source.Width;
                 d.InputHeight = source.Height;
                 d.OutputWidth = width;
@@ -579,7 +583,7 @@ struct Session {
             float color[4] = {t, 0.2f, 1.f - t, 1.f};
             context->ClearRenderTargetView(test_target.get(), color);
         }
-        sample_preview(bgra.get(), now);
+        sample_preview(bgra.get(), clock100());
         if (!packet) {
             if (frame) frame.Close();
             // The independent preview worker can wait for its own copy. The
@@ -641,9 +645,15 @@ struct Session {
             stage = "previewing selected game window";
             capture.StartCapture();
             while (!stop(ctx) && !closed()) {
-                if (!IsIconic(window) && IsWindowVisible(window))
-                    submit(clock100(), false);
-                for (int i=0; i<10 && !stop(ctx); ++i) Sleep(50);
+                if (IsIconic(window) || !IsWindowVisible(window)) {
+                    Sleep(100);
+                    continue;
+                }
+                submit(clock100(), false);
+                const auto remaining = next_preview - clock100();
+                const auto wait_ms = remaining > 0 ? (remaining + 9999) / 10000 : 1000 / fps;
+                for (int left = int(wait_ms); left > 0 && !stop(ctx); left -= 25)
+                    Sleep(std::min(left, 25));
             }
             return;
         }
