@@ -74,6 +74,27 @@ static_assert([] {
     return c.index == 126;
 }());
 
+// Budget for a stage that makes no progress. Only observed loop time counts:
+// a suspended PC or a blocked thread adds at most one second, so the first
+// tick after a long stall still gets a full chance to recover. Media
+// timestamps never feed this clock.
+struct Stall {
+    int64_t total = 0;
+    constexpr bool expired(int64_t elapsed) {
+        total += std::clamp<int64_t>(elapsed, 0, second);
+        return total > 5 * second;
+    }
+};
+static_assert([] {
+    Stall s;
+    if (s.expired(3600 * second)) return false; // one suspended tick
+    for (int i = 0; i < 4 * 60; ++i)
+        if (s.expired(second / 60)) return false;
+    for (int i = 0; i < 60; ++i)
+        if (s.expired(second / 60)) return true; // a live loop still times out
+    return false;
+}());
+
 int64_t clock100() {
     static const LONGLONG freq = []() {
         LARGE_INTEGER f;
@@ -84,6 +105,45 @@ int64_t clock100() {
     QueryPerformanceCounter(&n);
     return n.QuadPart / freq * second + (n.QuadPart % freq) * second / freq;
 }
+
+// Opt in with SYNXCLIP_VIDEO_STATS=1. Prints counts and timings to stderr,
+// never window titles, paths or image data.
+struct Stats {
+    inline static const bool on = [] {
+        char value[2]{};
+        return GetEnvironmentVariableA("SYNXCLIP_VIDEO_STATS", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    int64_t since = 0, now = 0;
+    int64_t age_total = 0, age_max = 0, longest_tick = 0;
+    unsigned submitted = 0, repeated = 0, encoded = 0, aged = 0;
+    unsigned no_credit = 0, no_surface = 0, no_image = 0, skipped = 0;
+    unsigned copies = 0, delivered = 0, superseded = 0, not_ready = 0, full = 0, ui_busy = 0;
+    HRESULT map_error = S_OK;
+
+    void frame_age(int64_t age) {
+        age_total += age;
+        age_max = std::max(age_max, age);
+        ++aged;
+    }
+    void report(int fps) noexcept {
+        if (!on || now <= since) return;
+        const double seconds = double(now - since) / second;
+        std::fprintf(stderr,
+                     "Video stats %.1fs: target %d fps, submitted %.2f fps, encoded %u, repeated %u, "
+                     "no credit %u, no surface %u, no image %u, skipped deadlines %u, longest tick %.1f ms, "
+                     "source age avg %.1f max %.1f ms\n",
+                     seconds, fps, submitted / seconds, encoded, repeated, no_credit, no_surface, no_image,
+                     skipped, longest_tick / 10000.0, aged ? age_total / 10000.0 / aged : 0.0,
+                     age_max / 10000.0);
+        std::fprintf(stderr,
+                     "Preview stats: delivered %.2f fps, copies %u, superseded %u, map not ready %u, "
+                     "readbacks full %u, UI busy %u, map error 0x%08X\n",
+                     delivered / seconds, copies, superseded, not_ready, full, ui_busy, unsigned(map_error));
+        const auto end = now;
+        *this = {};
+        since = now = end;
+    }
+};
 
 struct Session {
     HWND window;
@@ -99,10 +159,19 @@ struct Session {
     struct Monitor {
         com_ptr<ID3D11VideoProcessorEnumerator> formats;
         com_ptr<ID3D11VideoProcessor> processor;
-        com_ptr<ID3D11Texture2D> target, staging;
+        com_ptr<ID3D11Texture2D> target;
         com_ptr<ID3D11VideoProcessorOutputView> output;
-        bool pending = false;
+        // The first `pending` entries are in-flight copies, oldest first. A
+        // readback can take several ticks, so one surface would cap the rate.
+        // Later surfaces are created only when all earlier ones are in flight.
+        std::array<com_ptr<ID3D11Texture2D>, 3> staging;
+        unsigned pending = 0;
+        void release(unsigned n) {
+            std::rotate(staging.begin(), staging.begin() + n, staging.begin() + pending);
+            pending -= n;
+        }
     } monitor;
+    Stats stats;
     bool monitor_failed = false;
     int64_t next_preview = 0;
     const char* stage = "initializing";
@@ -164,6 +233,7 @@ struct Session {
     }
 
     ~Session() noexcept {
+        stats.report(fps);
         try {
             if (capture)
                 capture.Close();
@@ -194,17 +264,19 @@ struct Session {
         video = device.as<ID3D11VideoDevice>();
         processing = context.as<ID3D11VideoContext>();
         if (window) {
-            stage = desktop() ? "opening primary monitor" : "opening selected window";
+            stage = "checking Windows Graphics Capture support";
             if (closed() || !GraphicsCaptureSession::IsSupported())
                 winrt::throw_hresult(E_INVALIDARG);
             auto factory = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
             if (desktop()) {
+                stage = "creating primary monitor capture item";
                 auto monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
                 if (!monitor)
                     winrt::throw_hresult(E_INVALIDARG);
                 check_hresult(factory->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
                                                          winrt::put_abi(item)));
             } else {
+                stage = "creating selected-window capture item";
                 check_hresult(factory->CreateForWindow(window, winrt::guid_of<GraphicsCaptureItem>(),
                                                        winrt::put_abi(item)));
             }
@@ -212,10 +284,13 @@ struct Session {
             source = item.Size();
             if (source.Width < 16 || source.Height < 16)
                 winrt::throw_hresult(E_INVALIDARG);
+            stage = "creating Windows Graphics Capture device";
             check_hresult(CreateDirect3D11DeviceFromDXGIDevice(
                 device.as<IDXGIDevice>().get(), reinterpret_cast<IInspectable**>(winrt::put_abi(wrapped))));
+            stage = "creating Windows Graphics Capture frame pool";
             pool = Direct3D11CaptureFramePool::CreateFreeThreaded(wrapped, Pixel::B8G8R8A8UIntNormalized, 2,
                                                                   source);
+            stage = "creating Windows Graphics Capture session";
             capture = pool.CreateCaptureSession(item);
             if (borderless && !desktop()) {
                 try {
@@ -304,14 +379,50 @@ struct Session {
         processing->VideoProcessorSetOutputBackgroundColor(p, FALSE, &black);
     }
 
+    // Deliver only the newest finished copy. Copies finish in order, so stop at
+    // the first busy one. False means the device cannot map the surface at all.
+    bool drain_preview() noexcept {
+        auto& m = monitor;
+        unsigned ready = 0;
+        D3D11_MAPPED_SUBRESOURCE newest{};
+        while (ready < m.pending) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            const HRESULT hr = context->Map(m.staging[ready].get(), 0, D3D11_MAP_READ,
+                                            D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                ++stats.not_ready;
+                break;
+            }
+            if (ready) context->Unmap(m.staging[ready - 1].get(), 0);
+            if (FAILED(hr)) {
+                stats.map_error = hr;
+                return false;
+            }
+            newest = mapped;
+            ++ready;
+        }
+        if (!ready) return true;
+        preview(ctx, static_cast<const uint8_t*>(newest.pData), newest.RowPitch);
+        context->Unmap(m.staging[ready - 1].get(), 0);
+        m.release(ready);
+        ++stats.delivered;
+        stats.superseded += ready - 1;
+        return true;
+    }
+
     void sample_preview(ID3D11Texture2D* bgra, int64_t now) noexcept {
         if (!preview || desktop() || monitor_failed) return;
         auto& m = monitor;
-        if (!m.pending && now < next_preview) return;
+        // Choose the capture tick nearest to the deadline. Without this, a tick
+        // that wakes slightly early would slip the preview by a whole frame.
+        const bool due = now + (packet ? second / (2 * fps) : 0) >= next_preview;
+        if (!m.pending && !due) return;
         const int rate = preview(ctx, nullptr, 0);
         if (rate < 0) {
-            // UI still owns the preceding update. Keep surfaces warm and skip this blit.
-            next_preview = now + second / 60;
+            // UI still owns the preceding update. Keep surfaces warm and skip this
+            // blit. The recorder retries on its next tick, so leave the phase alone.
+            if (!packet) next_preview = now + second / 60;
+            ++stats.ui_busy;
             return;
         }
         if (rate == 0) {
@@ -319,17 +430,16 @@ struct Session {
             next_preview = now + second / 4;
             return;
         }
-        if (m.pending) {
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(context->Map(m.staging.get(), 0, D3D11_MAP_READ,
-                                       D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
-                preview(ctx, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
-                context->Unmap(m.staging.get(), 0);
-                m.pending = false;
-            }
-            if (m.pending || now < next_preview) return;
+        if (m.pending && !drain_preview()) {
+            monitor_failed = true;
+            m = {};
+            return;
         }
-        if (!bgra) return;
+        if (!due || !bgra) return;
+        if (m.pending == m.staging.size()) {
+            ++stats.full;
+            return;
+        }
         // Keep a steady phase despite small capture jitter. Never catch up
         // missed samples with a burst after a stall or a minimized window.
         const auto period = second / rate;
@@ -363,13 +473,18 @@ struct Session {
                 desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
                 desc.BindFlags=D3D11_BIND_RENDER_TARGET;
                 check_hresult(device->CreateTexture2D(&desc,nullptr,m.target.put()));
-                desc.BindFlags=0;
-                desc.Usage=D3D11_USAGE_STAGING;
-                desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-                check_hresult(device->CreateTexture2D(&desc,nullptr,m.staging.put()));
                 D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
                 out.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
                 check_hresult(video->CreateVideoProcessorOutputView(m.target.get(),m.formats.get(),&out,m.output.put()));
+            }
+            auto& staging = m.staging[m.pending];
+            if (!staging) {
+                D3D11_TEXTURE2D_DESC desc{};
+                m.target->GetDesc(&desc);
+                desc.BindFlags=0;
+                desc.Usage=D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                check_hresult(device->CreateTexture2D(&desc,nullptr,staging.put()));
             }
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
             in.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -379,8 +494,9 @@ struct Session {
             stream.Enable=TRUE;
             stream.pInputSurface=iv.get();
             check_hresult(processing->VideoProcessorBlt(m.processor.get(),m.output.get(),0,1,&stream));
-            context->CopyResource(m.staging.get(),m.target.get());
-            m.pending=true;
+            context->CopyResource(staging.get(),m.target.get());
+            ++m.pending;
+            ++stats.copies;
         } catch (...) {
             monitor_failed=true;
             m={};
@@ -585,6 +701,7 @@ struct Session {
             winrt::throw_hresult(MF_E_INVALID_TIMESTAMP);
         }
         last_output = pts;
+        ++stats.encoded;
         if (FAILED(result->GetSampleDuration(&duration)) || duration <= 0)
             duration = second / fps;
         com_ptr<IMFMediaBuffer> data;
@@ -633,7 +750,9 @@ struct Session {
         return target;
     }
 
-    void submit(int64_t now, bool minimized, int64_t duration) {
+    // True means real progress: a frame reached the encoder, or the capture pool
+    // followed a source resize. A frame that finds no free surface is not progress.
+    bool submit(int64_t now, bool minimized, int64_t duration) {
         stage = "obtaining capture frame";
         Direct3D11CaptureFrame frame{nullptr};
         com_ptr<ID3D11Texture2D> bgra;
@@ -652,7 +771,8 @@ struct Session {
                 auto size = frame.ContentSize();
                 if (size.Width < 2 || size.Height < 2) {
                     frame.Close();
-                    return;
+                    ++stats.no_image;
+                    return false;
                 }
                 if (size.Width != source.Width || size.Height != source.Height) {
                     frame.Close();
@@ -660,9 +780,11 @@ struct Session {
                     pool.Recreate(wrapped, Pixel::B8G8R8A8UIntNormalized, 2, source);
                     if (packet) configure_processor();
                     else monitor = {};
-                    return;
+                    ++stats.no_image;
+                    return true;
                 }
                 check_hresult(frame.Surface().as<SurfaceAccess>()->GetInterface(IID_PPV_ARGS(bgra.put())));
+                if (stats.on) stats.frame_age(clock100() - frame.SystemRelativeTime().count());
             }
         } else if (!window) {
             bgra = test_image;
@@ -677,26 +799,30 @@ struct Session {
             // recorder always polls with DO_NOT_WAIT on subsequent frames.
             if (monitor.pending) {
                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                check_hresult(context->Map(monitor.staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
+                auto staging = monitor.staging[monitor.pending - 1].get();
+                check_hresult(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped));
                 preview(ctx, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
-                context->Unmap(monitor.staging.get(), 0);
-                monitor.pending = false;
+                context->Unmap(staging, 0);
+                monitor.pending = 0;
             }
             if (monitor_failed) winrt::throw_hresult(E_FAIL);
-            return;
+            return true;
         }
         // Bridge short capture gaps on the GPU. Keep the low-power 2 Hz
         // refresh for minimized windows and sources that stop updating.
         const bool idle = minimized || now - last_image > second / 10;
-        if (!bgra && (!previous || (idle && now - last < second / 2)))
-            return;
+        if (!bgra && (!previous || (idle && now - last < second / 2))) {
+            ++stats.no_image;
+            return false;
+        }
         stage = "obtaining NV12 sample";
         com_ptr<IMFSample> sample;
         HRESULT hr = allocator->AllocateSample(sample.put());
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) {
             if (frame)
                 frame.Close();
-            return;
+            ++stats.no_surface;
+            return false;
         }
         check_hresult(hr);
         auto dst = texture(sample.get());
@@ -706,8 +832,10 @@ struct Session {
             last_image = now;
             if (frame)
                 frame.Close();
-        } else
+        } else {
             context->CopyResource(dst.get(), texture(previous.get()).get());
+            ++stats.repeated;
+        }
         if (!origin)
             origin = now;
         // The hardware's regular two-second GOP usually suffices. Give its IDR
@@ -726,6 +854,8 @@ struct Session {
         previous = sample;
         last = now;
         --credits;
+        ++stats.submitted;
+        return true;
     }
 
     void start_capture() {
@@ -775,50 +905,59 @@ struct Session {
         status(ctx, desktop() ? "Capturing primary display with hardware H.264"
                               : window ? "Capturing window with hardware H.264" : "Synthetic hardware H.264 test");
         FrameClock clock{clock100(), fps};
-        int64_t waiting = clock.start;
-        int64_t progress = clock.start;
+        Stall source_stall, encoder_stall;
+        int64_t tick = clock.start;
+        stats.since = stats.now = tick;
         bool paused = false;
         while (!stop(ctx)) {
             if (border_request) apply_border_request();
             if (closed())
                 break;
-            auto now = clock100();
+            const auto now = clock100();
+            const auto elapsed = now - tick;
+            tick = stats.now = now;
+            stats.longest_tick = std::max(stats.longest_tick, elapsed);
+            if (stats.on && now - stats.since >= 10 * second) stats.report(fps);
             bool minimized = window && !desktop() && (IsIconic(window) || !IsWindowVisible(window));
             if (paused != minimized) {
                 status(ctx, minimized ? "Game hidden, holding last frame" : "Game visible, resuming capture");
                 paused = minimized;
                 if (!paused) {
                     force_next_image = true;
-                    // A minimized or hidden window is an intentional hold. Do
-                    // not let the old media timestamp trip the recovery watch-
-                    // dog on the first frame after it becomes visible again.
-                    progress = now;
+                    // A minimized or hidden window is an intentional hold, so
+                    // give the source a full budget when it is visible again.
+                    source_stall = {};
                 }
             }
             pump();
             if (credits) {
+                encoder_stall = {};
+                bool progress = false;
                 try {
-                    const auto before = last;
-                    submit(clock.due(), paused, clock.duration());
-                    if (last != before)
-                        progress = now;
+                    progress = submit(clock.due(), paused, clock.duration());
                 } catch (winrt::hresult_error const&) {
                     if (closed())
                         break;
                     throw;
                 }
-                if (!paused && now - progress > 5 * second) {
+                if (progress) {
+                    source_stall = {};
+                } else if (!paused && source_stall.expired(elapsed)) {
                     stage =
                         last ? "waiting for a free capture surface" : "waiting for the first window frame";
                     winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
                 }
-                waiting = now;
-            } else if (now - waiting > second * 5) {
-                stage = "waiting for hardware encoder input request";
-                winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+            } else {
+                ++stats.no_credit;
+                if (encoder_stall.expired(elapsed)) {
+                    stage = "waiting for hardware encoder input request";
+                    winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+                }
             }
             auto after = clock100();
+            const auto index = clock.index;
             clock.advance(after, paused);
+            if (!paused) stats.skipped += unsigned(clock.index - index - 1);
             if (clock.due() <= after)
                 continue;
             LARGE_INTEGER due;
@@ -881,14 +1020,9 @@ extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, 
     } catch (...) {
         auto hr = winrt::to_hresult();
         char error[192];
-        if (hr == HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED) ||
-            hr == HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE)) {
-            std::snprintf(error, sizeof(error),
-                          "Windows capture service is disabled while %s (0x%08X). Set Capture Service to Manual and retry.",
-                          stage, unsigned(hr));
-        } else {
-            std::snprintf(error, sizeof(error), "Video error while %s (0x%08X)", stage, unsigned(hr));
-        }
+        // A service HRESULT alone cannot identify which Windows service
+        // is disabled. The UI checks the template and current instance.
+        std::snprintf(error, sizeof(error), "Video error while %s (0x%08X)", stage, unsigned(hr));
         status(ctx, error);
         return hr;
     }

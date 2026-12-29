@@ -2,7 +2,7 @@
 
 **62% less CPU time and 56% less RAM than OBS Replay Buffer** in our [1080p benchmark](docs/benchmark.md). Both saved **60 FPS**.
 
-Press **Alt+F10** to save the last 30 seconds of gameplay. Watch and trim your clips in Moments.
+Press **Alt+F10** to save up to the last 30 seconds of gameplay. Watch and trim your clips in Moments.
 
 **[Download for Windows x64](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip-Setup.exe)** · [Standalone EXE](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip.exe) · [Setup and controls](docs/guide.md)
 

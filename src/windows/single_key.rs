@@ -124,13 +124,15 @@ impl Binding {
         }
     }
 
-    pub(super) fn ensure_registration(&self) {
+    pub(super) fn ensure_registration(&mut self) -> bool {
         // Rune and some overlays legitimately replace the process-wide raw
         // keyboard registration. Reclaim it on the listener thread so a saved
         // ordinary key cannot silently stop working after startup.
         if registered_keyboard().is_none_or(|d| d.hwndTarget != self.window) {
-            let _ = register(keyboard(self.window));
+            self.held = unsafe { GetAsyncKeyState(self.vk as i32) < 0 };
+            return register(keyboard(self.window));
         }
+        true
     }
 
     fn edge(&mut self, vk: u32, down: bool) -> bool {
@@ -173,6 +175,9 @@ mod tests {
             let device = registered_keyboard().unwrap();
             assert_eq!(device.hwndTarget, binding.window);
             assert_eq!(device.dwFlags, RIDEV_INPUTSINK);
+            assert!(register(keyboard(null_mut())));
+            assert!(binding.ensure_registration());
+            assert_eq!(registered_keyboard().unwrap().hwndTarget, binding.window);
             binding.edge(vk, false);
             assert!(!binding.edge(32, true));
             assert!(binding.edge(vk, true));

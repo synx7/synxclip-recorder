@@ -17,5 +17,64 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .unwrap_or(5)
         .clamp(2, 120);
-    synxclip::capture::smoke(Path::new(path), speed, secs)
+    if args.iter().any(|a| a == "--preview") {
+        preview_test(Path::new(path), speed, secs)
+    } else {
+        synxclip::capture::smoke(Path::new(path), speed, secs)
+    }
+}
+
+// Exercise the real preview mailbox, audio readiness and muxer using only
+// generated frames and synthetic audio. No screen or device is opened.
+fn preview_test(path: &Path, speed: i32, secs: u64) -> Result<(), String> {
+    use std::{
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{Duration, Instant},
+    };
+    use synxclip::{capture::Session, settings::Settings};
+    let mut session = Session::start(
+        0,
+        &Settings {
+            speed,
+            height: 1080,
+            ..Default::default()
+        },
+    );
+    let (tx, rx) = mpsc::channel();
+    let busy = Arc::new(AtomicBool::new(false));
+    session.configure_preview(30, &busy, || {
+        Box::new(move || {
+            let _ = tx.send(());
+        })
+    });
+    let start = Instant::now();
+    let mut stamps = Vec::new();
+    while start.elapsed() < Duration::from_secs(secs) && !session.finished() {
+        if rx.recv_timeout(Duration::from_secs(1)).is_ok() && session.take_preview(true).is_some() {
+            stamps.push(Instant::now());
+        }
+    }
+    if stamps.len() < 2 {
+        return Err(format!("Preview failed. {}", session.note()));
+    }
+    let hz = (stamps.len() - 1) as f64
+        / stamps
+            .last()
+            .unwrap()
+            .duration_since(stamps[0])
+            .as_secs_f64();
+    let begin = Instant::now();
+    let save = session.pending_save()?;
+    let snapshot = begin.elapsed();
+    let clip = save();
+    let ready = begin.elapsed();
+    clip.write_mp4(path)?;
+    println!(
+        "preview={hz:.2} fps, snapshot={snapshot:?}, ready={ready:?}, published={:?}",
+        begin.elapsed()
+    );
+    if !session.stop() {
+        return Err(session.note());
+    }
+    Ok(())
 }

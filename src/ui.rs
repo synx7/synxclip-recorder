@@ -29,9 +29,11 @@ pub struct Model {
     recent: filmstrip::Filmstrip,
     pub show_clip: bool,
     pub catalog: Vec<crate::catalog::Game>,
-    catalog_request: u64,
-    artwork: std::sync::Arc<crate::catalog::Artwork>,
+    /// The scan in flight, if any. Later requests share it.
+    catalog_scan: Option<crate::catalog::Flag>,
+    artwork: crate::catalog::Artwork,
     preview_demand: Demand,
+    /// Games on screen without launcher artwork. Only these need a live preview.
     visible_covers: std::sync::Arc<std::collections::BTreeSet<std::path::PathBuf>>,
     pub capture_visible: bool,
     pub handle: Option<AppHandle<Model>>,
@@ -64,7 +66,7 @@ impl Model {
             recent: Default::default(),
             show_clip: false,
             catalog: vec![],
-            catalog_request: 0,
+            catalog_scan: None,
             artwork: Default::default(),
             preview_demand: Default::default(),
             visible_covers: Default::default(),
@@ -92,15 +94,24 @@ impl Model {
     pub fn cancel_edit(&mut self) {
         self.prefs.edit = None;
         self.number.clear();
-        self.before_drag = None;
+        if let Some(before) = self.before_drag.take() {
+            self.draft = before;
+        }
     }
     pub fn toast(&mut self, text: String) {
         self.toast = Some((text, std::time::Instant::now()));
     }
+    pub fn resume_catalog(&mut self) {
+        if self.page == 1 {
+            self.load_catalog();
+        }
+    }
     pub fn clear_catalog(&mut self) {
-        self.catalog_request += 1;
+        if let Some(scan) = self.catalog_scan.take() {
+            scan.store(false, std::sync::atomic::Ordering::Release);
+        }
         self.catalog.clear();
-        self.artwork = Default::default();
+        self.artwork.clear();
         self.capture_visible = false;
         self.visible_covers = Default::default();
     }
@@ -108,18 +119,21 @@ impl Model {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        self.catalog_request += 1;
-        let id = self.catalog_request;
-        let artwork = self.artwork.clone();
+        let Some(scan) = self.begin_scan() else {
+            return;
+        };
         std::thread::spawn(move || {
-            let games = crate::catalog::scan(Some(&artwork));
+            let games = crate::catalog::scan(Some(&scan));
             handle.update(move |m, _| {
-                if m.catalog_request == id && m.handle.as_ref().is_some_and(|h| h.is_visible()) {
+                if !m.end_scan(&scan) {
+                    return;
+                }
+                if m.handle.as_ref().is_some_and(|h| h.is_visible()) {
                     // Merge into both copies without committing unrelated draft edits.
                     let start = !m.applied.auto;
                     let added = m.applied.include_detected(games.iter().map(|g| &g.path));
                     m.draft.include_detected(games.iter().map(|g| &g.path));
-                    m.catalog = games;
+                    m.set_catalog(games);
                     if added {
                         m.update_preview();
                         if m.busy() {
@@ -131,6 +145,94 @@ impl Model {
                 }
             });
         });
+    }
+    fn begin_scan(&mut self) -> Option<crate::catalog::Flag> {
+        if self.catalog_scan.is_some() {
+            return None;
+        }
+        let scan = crate::catalog::Flag::new(true.into());
+        self.catalog_scan = Some(scan.clone());
+        Some(scan)
+    }
+    /// False when the scan was cancelled, so its result must be ignored.
+    fn end_scan(&mut self, scan: &crate::catalog::Flag) -> bool {
+        self.catalog_scan
+            .take_if(|current| std::sync::Arc::ptr_eq(current, scan))
+            .is_some()
+    }
+    fn set_catalog(&mut self, mut games: Vec<crate::catalog::Game>) {
+        // Keep covers on screen while their files are checked again.
+        for old in self.catalog.drain(..).filter(|g| g.art.is_some()) {
+            if let Some(game) = games
+                .iter_mut()
+                .find(|g| !g.sources.is_empty() && windows::same_path(&g.path, &old.path))
+            {
+                game.art = old.art;
+            }
+        }
+        self.catalog = games;
+        for path in self.artwork.visible() {
+            self.art_visible(&path, true);
+        }
+    }
+    /// Launcher artwork is decoded for visible covers and released afterwards.
+    fn art_visible(&mut self, path: &std::path::Path, on: bool) {
+        let game = self
+            .catalog
+            .iter_mut()
+            .find(|g| windows::same_path(&g.path, path));
+        if !on {
+            self.artwork.hide(path);
+            if let Some(game) = game {
+                game.art = None;
+            }
+            return;
+        }
+        let sources = game.map(|g| g.sources.as_slice()).unwrap_or_default();
+        self.artwork.show(path, sources);
+        if let Some(handle) = self.handle.clone()
+            && let Some(worker) = self.artwork.worker()
+        {
+            std::thread::spawn(move || {
+                worker.run(windows::cover, |loaded| {
+                    handle.update(move |m, _| m.art_loaded(loaded))
+                })
+            });
+        }
+    }
+    fn art_loaded(&mut self, loaded: crate::catalog::Loaded) {
+        if loaded.wanted()
+            && let Some(game) = self
+                .catalog
+                .iter_mut()
+                .find(|g| windows::same_path(&g.path, &loaded.game))
+        {
+            if loaded.art.is_none() {
+                // Nothing could be decoded. Use the clip or live preview.
+                game.sources.clear();
+            }
+            game.art = loaded.art;
+        }
+    }
+    fn cover_visible(
+        &mut self,
+        path: &std::path::Path,
+        fallback: bool,
+        clip: Option<&library::CoverId>,
+        on: bool,
+    ) {
+        self.art_visible(path, on);
+        if fallback {
+            let visible = std::sync::Arc::make_mut(&mut self.visible_covers);
+            if on {
+                visible.insert(path.into());
+            } else {
+                visible.remove(path);
+            }
+        }
+        if let Some(clip) = clip {
+            self.library.cover_visible(clip, on);
+        }
     }
     fn demand(&self) -> Demand {
         let timeline = self.page == 0 && !self.library.viewing();
@@ -164,6 +266,13 @@ impl Model {
         let _ = self
             .tx
             .send(Command::Preview(cfg.preview_allowed().then(|| cfg.clone())));
+    }
+    pub fn suspend_window(&mut self) {
+        self.cancel_edit();
+        self.library.pause();
+        self.live = None;
+        self.recent.clear();
+        self.set_preview_demand(Default::default());
     }
     pub fn clear_previews(&mut self) {
         self.live = None;
@@ -214,24 +323,31 @@ impl Model {
             self.draft.auto = false;
             self.draft.on_launch = false;
         }
-        if self.status.active && !self.draft.compatible(&self.applied) {
-            self.message = "Stop replay to apply these changes. Save your clip first.".into();
+        let next = if self.status.active {
+            self.draft.while_recording(&self.applied)
+        } else {
+            self.draft.clone()
+        };
+        // Apply privacy changes even during startup, before a slow profile
+        // write, and even when that write fails.
+        if self.tx.send(Command::Apply(next.clone())).is_err() {
+            self.draft = self.applied.clone();
+            self.message = "Recorder unavailable. Reopen synxclip.".into();
             return;
         }
-        match self.draft.save() {
-            Ok(()) => {
-                let gains_changed = self.applied.gains != self.draft.gains;
-                self.commit(self.draft.clone());
-                self.message.clear();
-                if gains_changed {
-                    let _ = self.tx.send(Command::Gains(self.applied.gains));
-                }
-                if self.busy() {
-                    let _ = self.tx.send(Command::Apply(self.applied.clone()));
-                }
+        let result = if next != self.applied {
+            next.save()
+        } else {
+            Ok(())
+        };
+        self.commit(next);
+        self.message = match result {
+            Err(e) => format!("Settings active for this session only. {e}"),
+            Ok(()) if self.draft != self.applied => {
+                "Save your clip and stop replay to apply video changes.".into()
             }
-            Err(e) => self.message = e.to_string(),
-        }
+            Ok(()) => String::new(),
+        };
     }
     fn commit(&mut self, saved: Settings) {
         let old = std::mem::replace(&mut self.applied, saved);
@@ -242,6 +358,9 @@ impl Model {
             || old.hide_game_border != self.applied.hide_game_border
         {
             self.update_preview();
+        }
+        if self.status.active && old.audio & 1 == 0 && self.applied.audio & 1 != 0 {
+            self.library.mute_for_capture();
         }
         if old.seconds != self.applied.seconds {
             self.recent.clear();
@@ -255,6 +374,13 @@ impl Model {
         }
     }
     pub fn shortcut_toggle(&mut self) {
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(|h| !h.is_visible() || h.is_minimized() == Some(true))
+        {
+            self.cancel_edit();
+        }
         if self.prefs.edit.is_none() {
             if self.draft.desktop && !self.busy() {
                 self.message = "Start full desktop replay from the status button.".into();
@@ -278,6 +404,7 @@ impl Model {
         } else if !self.draft.desktop && self.draft.game.as_os_str().is_empty() {
             self.library.pause();
             self.page = 1;
+            self.load_catalog();
             self.picker = if self.draft.games().next().is_none() {
                 windows::choices()
             } else {
@@ -422,14 +549,16 @@ fn top(s: &Model, w: f32) -> El {
         bar = bar.child(
             press(name, name, move |s, tx| match i {
                 0 => {
-                    s.library.pause();
-                    s.clear_previews();
+                    s.suspend_window();
                     tx.minimize()
                 }
                 1 => tx.toggle_maximized(),
                 _ if s.setup.is_some() => tx.quit(),
                 _ => match s.applied.close {
-                    settings::Close::Taskbar => tx.minimize(),
+                    settings::Close::Taskbar => {
+                        s.suspend_window();
+                        tx.minimize()
+                    }
                     settings::Close::Tray => tx.close_window(),
                     settings::Close::Quit => tx.quit(),
                 },
@@ -593,15 +722,22 @@ pub fn live_image(s: &Model, w: f32) -> El {
     } else {
         &s.status.toggle_key
     };
-    hero.child(el().absolute(0., 0.).size(w, 466.).linear_gradient(
-        std::f32::consts::PI,
-        [
-            (0., Color::BLACK.alpha(0.94)),
-            (0.40, Color::BLACK.alpha(0.06)),
-            (0.58, Color::BLACK.alpha(0.35)),
-            (1., Color::BLACK),
-        ],
-    ))
+    let game = source.to_path_buf();
+    hero.child(
+        el().key(format!("hero-art-{}", source.display()))
+            .absolute(0., 0.)
+            .size(w, 466.)
+            .linear_gradient(
+                std::f32::consts::PI,
+                [
+                    (0., Color::BLACK.alpha(0.94)),
+                    (0.40, Color::BLACK.alpha(0.06)),
+                    (0.58, Color::BLACK.alpha(0.35)),
+                    (1., Color::BLACK),
+                ],
+            )
+            .on_visible(move |s: &mut Model, on, _| s.art_visible(&game, on)),
+    )
     .child(
         display(&title, 70., WHITE)
             .w(w - 460.)
@@ -736,29 +872,28 @@ fn games(s: &Model, w: f32, h: f32) -> El {
         let title = entry.map_or(name.as_str(), |g| &g.name);
         let (info, thumbnail) = s.library.game_summary(&name);
         let art = entry.and_then(|g| g.art.as_ref());
-        let mut cover = el().size(160., 90.).radius(8.).fill(c("#101010")).center();
+        // Clip and live previews stand in only for games without launcher art.
+        let fallback = entry.is_none_or(|g| g.sources.is_empty());
+        let clip = thumbnail
+            .as_ref()
+            .filter(|_| fallback)
+            .map(|cover| cover.id.clone());
+        let game = path.clone();
+        // A new key reports the old cover as hidden, then the new one as visible.
+        let mut cover = el()
+            .key(format!("cover-{}-{fallback}-{clip:?}", path.display()))
+            .size(160., 90.)
+            .radius(8.)
+            .fill(c("#101010"))
+            .center()
+            .on_visible(move |s: &mut Model, on, _| {
+                s.cover_visible(&game, fallback, clip.as_ref(), on)
+            });
         let active = windows::same_path(path, s.status.source());
         let live = s.live.as_ref().filter(|_| active);
-        if art.is_none() {
-            let game = path.clone();
-            let clip = thumbnail.map(|c| (c.index, c.generation));
-            cover = cover
-                .key(format!("cover-{}-{clip:?}", path.display()))
-                .on_visible(move |s: &mut Model, on, _| {
-                    let visible = std::sync::Arc::make_mut(&mut s.visible_covers);
-                    if on {
-                        visible.insert(game.clone());
-                    } else {
-                        visible.remove(&game);
-                    }
-                    if let Some((i, g)) = clip {
-                        s.library.cover_visible(i, g, on);
-                    }
-                });
-        }
         if let Some(px) = art
             .or(live)
-            .or_else(|| thumbnail.and_then(|cover| cover.image))
+            .or_else(|| thumbnail.as_ref().and_then(|cover| cover.image))
         {
             cover = cover
                 .clip_rounded(8.)
@@ -810,22 +945,11 @@ fn games(s: &Model, w: f32, h: f32) -> El {
                         s.message = "Stop desktop replay before switching to a game.".into();
                         return;
                     }
-                    let recording = windows::same_path(&s.status.target, &path);
                     s.draft.desktop = false;
                     s.draft.set_game(path.clone(), !on);
                     s.draft.auto =
                         s.draft.game.is_absolute() && !s.draft.manual_start && !s.draft.on_launch;
-                    if recording {
-                        let _ = s.tx.send(Command::Stop);
-                        if let Err(e) = s.draft.save() {
-                            s.message = e.to_string();
-                            return;
-                        }
-                        s.commit(s.draft.clone());
-                        if s.applied.auto {
-                            let _ = s.tx.send(Command::Arm(s.applied.clone()));
-                        }
-                    } else if !s.busy() && !on && !s.applied.auto && s.draft.auto {
+                    if !s.busy() && !on && !s.applied.auto && s.draft.auto {
                         s.toggle()
                     } else {
                         s.changed()
@@ -864,6 +988,15 @@ pub fn on_key(s: &mut Model, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
     if s.setup.is_some() {
+        return false;
+    }
+    if s.handle
+        .as_ref()
+        .is_some_and(|h| h.is_minimized() == Some(true))
+    {
+        if s.preview_demand != Demand::default() || s.live.is_some() || s.prefs.edit.is_some() {
+            s.suspend_window();
+        }
         return false;
     }
     if s.library.deferred()
@@ -922,8 +1055,8 @@ pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
         &s.message
     } else if !s.status.active && !s.status.note.is_empty() {
         &s.status.note
-    } else if s.status.result.starts_with("Save failed") || s.status.saving {
-        &s.status.result
+    } else if let Some(result) = s.status.result.notice() {
+        result
     } else if !s.status.audio_warning.is_empty() {
         &s.status.audio_warning
     } else if let Some((text, _)) = &s.toast {
@@ -932,26 +1065,44 @@ pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
         ""
     };
     if !msg.is_empty() {
+        let y = if s.library.viewing() && s.page == 0 {
+            56.
+        } else {
+            h - 60.
+        };
+        let details = !s.status.details.is_empty() && msg == s.status.note;
+        if details {
+            root = root.child(
+                press("copy-error", "Copy details", |s, tx| {
+                    tx.copy(s.status.details.clone());
+                    s.status.note.clear();
+                    s.toast("Capture details copied".into());
+                })
+                .absolute(w - 172., y)
+                .px(18.)
+                .h(40.)
+                .radius(20.)
+                .fill(c("#292929"))
+                .child(txt("Copy details", 14., WHITE)),
+            );
+        }
         root = root.child(
             press("notice", "Dismiss", |s, _| {
                 s.message.clear();
                 s.toast = None;
                 s.status.note.clear();
-                s.status.result.clear()
+                s.status.result = Default::default()
             })
-            .absolute(
-                40.,
-                if s.library.viewing() && s.page == 0 {
-                    56.
-                } else {
-                    h - 60.
-                },
-            )
+            .absolute(40., y)
             .px(18.)
             .h(40.)
             .radius(20.)
             .fill(c("#202020"))
-            .child(txt(msg, 14., WHITE)),
+            .child(
+                txt(msg, 14., WHITE)
+                    .max_w(w - if details { 260. } else { 120. })
+                    .truncate(),
+            ),
         );
     }
     root
@@ -1021,4 +1172,69 @@ fn changing_preview_sources_or_starting_replay_discards_old_frames() {
     model.live = Some(rune::Pixels::from_rgba(1, 1, vec![255; 4]));
     model.receive(Status::default());
     assert!(model.live.is_none());
+}
+
+#[test]
+fn catalog_scans_are_shared_and_cancelled_with_the_window() {
+    let mut m = Model::new(std::sync::mpsc::channel().0, Settings::default());
+    let first = m.begin_scan().unwrap();
+    assert!(m.begin_scan().is_none(), "a second request shares the scan");
+    m.clear_catalog();
+    assert!(!first.load(std::sync::atomic::Ordering::Acquire));
+    let second = m.begin_scan().unwrap();
+    assert!(!m.end_scan(&first), "a stale scan cannot end the new one");
+    assert!(m.begin_scan().is_none());
+    assert!(m.end_scan(&second));
+    assert!(m.begin_scan().is_some());
+}
+
+#[test]
+fn artwork_is_kept_only_for_visible_games() {
+    let mut m = Model::new(std::sync::mpsc::channel().0, Settings::default());
+    // Any readable file works, because the test supplies the decoder.
+    let file = std::env::current_exe().unwrap();
+    let game = |name: &str| crate::catalog::Game {
+        path: format!(r"C:\Test\{name}.exe").into(),
+        name: name.into(),
+        store: "Steam",
+        sources: vec![file.clone()],
+        art: None,
+    };
+    let image = || Some(rune::Pixels::from_rgba(1, 1, vec![255; 4]));
+    let a = std::path::Path::new(r"c:\test\a.exe");
+    let decode = |m: &mut Model, art: Option<rune::Pixels>| {
+        let mut loaded = Vec::new();
+        if let Some(worker) = m.artwork.worker() {
+            worker.run(|_| art.clone(), |l| loaded.push(l));
+        }
+        for l in loaded {
+            m.art_loaded(l);
+        }
+    };
+    let art = |m: &Model| -> Vec<bool> { m.catalog.iter().map(|g| g.art.is_some()).collect() };
+
+    // Visibility can arrive before the catalog.
+    m.cover_visible(a, true, None, true);
+    assert!(m.visible_covers.contains(a));
+    m.cover_visible(a, true, None, false);
+    m.cover_visible(a, false, None, true);
+    assert!(m.visible_covers.is_empty());
+    m.set_catalog(vec![game("A"), game("B")]);
+    decode(&mut m, image());
+    assert_eq!(art(&m), [true, false]);
+
+    // A new scan keeps the image on screen.
+    m.set_catalog(vec![game("A"), game("B")]);
+    assert_eq!(art(&m), [true, false]);
+    decode(&mut m, None);
+    m.cover_visible(a, false, None, false);
+    assert_eq!(art(&m), [false, false]);
+    assert!(m.artwork.visible().is_empty());
+
+    // Unreadable artwork switches the cover to its fallback.
+    m.clear_catalog();
+    m.set_catalog(vec![game("A")]);
+    m.cover_visible(a, false, None, true);
+    decode(&mut m, None);
+    assert!(m.catalog[0].sources.is_empty() && m.catalog[0].art.is_none());
 }

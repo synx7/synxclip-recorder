@@ -6,7 +6,7 @@ use std::{
     ffi::{CStr, c_char, c_void},
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -46,13 +46,61 @@ struct Context {
     audio_warning: Mutex<String>,
     frames: AtomicU64,
     audio: AtomicU64,
+    // Both change under the `replay` lock, so `audio_ready` cannot miss one.
     audio_end: AtomicI64,
+    audio_open: AtomicBool,
+    audio_ready: Condvar,
     audio_source: AtomicI32,
     gains: AtomicU64,
     preview_fps: AtomicU8,
     preview_busy: OnceLock<Arc<AtomicBool>>,
     preview_ready: OnceLock<Box<dyn Fn() + Send + Sync>>,
     preview: Mutex<Option<Vec<u8>>>,
+}
+impl Context {
+    fn new(s: &Settings, source: i32) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            replay: Mutex::new(Replay::new(s.seconds, s.cap())),
+            note: Mutex::new(String::new()),
+            audio_warning: Mutex::new(String::new()),
+            frames: AtomicU64::new(0),
+            audio: AtomicU64::new(0),
+            audio_end: AtomicI64::new(0),
+            audio_open: AtomicBool::new(source != 0),
+            audio_ready: Condvar::new(),
+            audio_source: AtomicI32::new(source),
+            gains: AtomicU64::new(levels(s.gains)),
+            preview_fps: AtomicU8::new(0),
+            preview_busy: OnceLock::new(),
+            preview_ready: OnceLock::new(),
+            preview: Mutex::new(None),
+        }
+    }
+    // While audio is closed no packet can arrive, so a save must not wait.
+    fn set_audio_open(&self, open: bool) {
+        if self.audio_open.load(Ordering::Acquire) != open {
+            let ring = self.replay.lock().unwrap();
+            self.audio_open.store(open, Ordering::Release);
+            drop(ring);
+            self.audio_ready.notify_all();
+        }
+    }
+    // AAC trails video by a few blocks. Wait until audio covers the saved
+    // video, audio closes, or `limit` passes. The wait releases the ring lock.
+    fn finish_save(&self, mut saved: Snapshot, limit: Duration) -> Snapshot {
+        let end = saved.video_end();
+        let (ring, _) = self
+            .audio_ready
+            .wait_timeout_while(self.replay.lock().unwrap(), limit, |_| {
+                self.audio_open.load(Ordering::Acquire)
+                    && self.audio_end.load(Ordering::Acquire) < end
+            })
+            .unwrap();
+        ring.finish_audio(&mut saved);
+        drop(ring);
+        saved
+    }
 }
 // Each native invocation owns an Arc for the entire blocking call. No callback outlives that call.
 extern "C" fn stopping(ctx: *mut c_void) -> i32 {
@@ -155,21 +203,12 @@ extern "C" fn audio(ctx: *mut c_void, data: *const u8, len: usize, pts: i64, dur
     if data.is_null() || len == 0 {
         return;
     }
-    c.replay
-        .lock()
-        .unwrap()
-        .audio(unsafe { std::slice::from_raw_parts(data, len) }, pts, dur);
-    let end = pts.saturating_add(dur);
-    let mut previous = c.audio_end.load(Ordering::Relaxed);
-    while end > previous {
-        match c
-            .audio_end
-            .compare_exchange_weak(previous, end, Ordering::Release, Ordering::Relaxed)
-        {
-            Ok(_) => break,
-            Err(current) => previous = current,
-        }
-    }
+    let mut ring = c.replay.lock().unwrap();
+    ring.audio(unsafe { std::slice::from_raw_parts(data, len) }, pts, dur);
+    c.audio_end
+        .fetch_max(pts.saturating_add(dur), Ordering::Release);
+    drop(ring);
+    c.audio_ready.notify_all();
     c.audio.fetch_add(1, Ordering::Relaxed);
 }
 // Both gains are read together once per AAC block. Unity is exactly 65536.
@@ -234,21 +273,7 @@ impl Session {
     fn spawn(hwnd: usize, s: &Settings, preview_only: bool) -> Self {
         let (fps, kbps, speed, source) =
             (s.fps, s.kbps, s.speed, if hwnd == 0 { -1 } else { s.audio });
-        let ctx = Arc::new(Context {
-            stop: AtomicBool::new(false),
-            replay: Mutex::new(Replay::new(s.seconds, s.cap())),
-            note: Mutex::new(String::new()),
-            audio_warning: Mutex::new(String::new()),
-            frames: AtomicU64::new(0),
-            audio: AtomicU64::new(0),
-            audio_end: AtomicI64::new(0),
-            audio_source: AtomicI32::new(source),
-            gains: AtomicU64::new(levels(s.gains)),
-            preview_fps: AtomicU8::new(0),
-            preview_busy: OnceLock::new(),
-            preview_ready: OnceLock::new(),
-            preview: Mutex::new(None),
-        });
+        let ctx = Arc::new(Context::new(s, source));
         let mut threads = Vec::new();
         let c = ctx.clone();
         let height = s.height as i32;
@@ -284,7 +309,14 @@ impl Session {
                 while !c.stop.load(Ordering::Acquire) {
                     let mut selected = c.audio_source.load(Ordering::Acquire);
                     if selected == 0 {
-                        thread::sleep(Duration::from_millis(50));
+                        c.set_audio_open(false);
+                        // Check again after taking any locks. A concurrent change
+                        // or stop leaves a wake token even if it beats park().
+                        if !c.stop.load(Ordering::Acquire)
+                            && c.audio_source.load(Ordering::Acquire) == 0
+                        {
+                            thread::park();
+                        }
                         continue;
                     }
                     run_audio(&c.stop, || {
@@ -292,7 +324,8 @@ impl Session {
                         if selected == 0 {
                             return 0;
                         }
-                        unsafe {
+                        c.set_audio_open(true);
+                        let code = unsafe {
                             clip_audio(
                                 selected,
                                 gains,
@@ -302,9 +335,12 @@ impl Session {
                                 audio,
                                 audio_status,
                             )
-                        }
+                        };
+                        c.set_audio_open(false);
+                        code
                     });
                 }
+                c.set_audio_open(false);
                 0
             }));
         }
@@ -350,27 +386,17 @@ impl Session {
         let ring = self.ctx.replay.lock().unwrap();
         (ring.seconds(), ring.bytes())
     }
+    /// Encoded bytes held by the ring and by saves that are still in progress.
+    pub fn retained_bytes(&self) -> usize {
+        self.ctx.replay.lock().unwrap().retained_bytes()
+    }
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         self.ctx.replay.lock().unwrap().snapshot()
     }
     pub fn pending_save(&self) -> Result<impl FnOnce() -> Snapshot + Send + use<>, String> {
-        let mut saved = self.snapshot()?;
+        let saved = self.snapshot()?;
         let ctx = self.ctx.clone();
-        let audio = self.threads.len() > 1;
-        Ok(move || {
-            if audio {
-                // AAC trails video by a few blocks. Wait only until this
-                // snapshot's boundary is covered, with a bounded fallback for
-                // a missing or disconnected device.
-                let end = saved.video_end();
-                let deadline = Instant::now() + Duration::from_millis(200);
-                while ctx.audio_end.load(Ordering::Acquire) < end && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                ctx.replay.lock().unwrap().finish_audio(&mut saved);
-            }
-            saved
-        })
+        Ok(move || ctx.finish_save(saved, Duration::from_millis(200)))
     }
     pub fn resize(&self, cfg: &Settings) {
         self.set_gains(cfg);
@@ -386,11 +412,18 @@ impl Session {
     pub fn set_gains_values(&self, gains: [i32; 2]) {
         self.ctx.gains.store(levels(gains), Ordering::Relaxed);
     }
+    fn wake_audio(&self) {
+        if let Some(audio) = self.threads.get(1) {
+            audio.thread().unpark();
+        }
+    }
     pub fn set_audio(&self, cfg: &Settings) {
         self.ctx.audio_source.store(cfg.audio, Ordering::Release);
+        self.wake_audio();
     }
     pub fn stop(&mut self) -> bool {
         self.ctx.stop.store(true, Ordering::Release);
+        self.wake_audio();
         let mut ok = !self.threads.is_empty();
         for t in self.threads.drain(..) {
             ok &= matches!(t.join(), Ok(0));
@@ -489,4 +522,65 @@ fn failed_audio_retries_without_ending_the_video_session() {
         -1
     });
     assert!(stop.load(Ordering::Acquire));
+}
+
+#[cfg(test)]
+fn feed(c: &Context, pts: i64, video_frame: bool) {
+    let ctx = std::ptr::from_ref(c).cast_mut().cast::<c_void>();
+    let data = [1u8];
+    if video_frame {
+        let key = i32::from(pts == 0);
+        video(ctx, data.as_ptr(), 1, pts, 1_000, key, 640, 480);
+    } else {
+        audio(ctx, data.as_ptr(), 1, pts, 500);
+    }
+}
+
+#[test]
+fn save_wait_ends_when_audio_covers_the_saved_video() {
+    let c = Context::new(&Settings::default(), -1);
+    feed(&c, 0, true);
+    feed(&c, 0, false);
+    let saved = c.replay.lock().unwrap().snapshot().unwrap();
+    assert_eq!(saved.audio_packets(), 1);
+    let start = Instant::now();
+    let saved = thread::scope(|s| {
+        let save = s.spawn(|| c.finish_save(saved, Duration::from_secs(20)));
+        thread::sleep(Duration::from_millis(50));
+        // Both callbacks need the ring lock while the save is waiting.
+        feed(&c, 1_000, true);
+        feed(&c, 500, false);
+        feed(&c, 1_000, false);
+        save.join().unwrap()
+    });
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(saved.video_end(), 1_000);
+    assert_eq!(saved.audio_packets(), 2);
+}
+
+#[test]
+fn save_wait_is_bounded_and_skipped_when_audio_is_closed() {
+    let c = Context::new(&Settings::default(), -1);
+    feed(&c, 0, true);
+    let snapshot = || c.replay.lock().unwrap().snapshot().unwrap();
+
+    // Open but silent: give up at the limit and keep the video.
+    let limit = Duration::from_millis(60);
+    let start = Instant::now();
+    let saved = c.finish_save(snapshot(), limit);
+    assert!(start.elapsed() >= limit);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!((saved.video_end(), saved.audio_packets()), (1_000, 0));
+
+    // Closing audio, as stop and device loss do, releases a waiting save.
+    let start = Instant::now();
+    let saved = snapshot();
+    thread::scope(|s| {
+        let save = s.spawn(|| c.finish_save(saved, Duration::from_secs(20)));
+        thread::sleep(Duration::from_millis(50));
+        c.set_audio_open(false);
+        save.join().unwrap();
+    });
+    c.finish_save(snapshot(), Duration::from_secs(20));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }

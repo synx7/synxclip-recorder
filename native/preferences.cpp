@@ -18,6 +18,32 @@ struct Apartment {
 constexpr auto app=L"synxclip";
 }
 
+// Read-only context for a failed capture. Never include a user, logon
+// identifier, executable path or window title in the copied report.
+extern "C" void clip_capture_info(DWORD* build, DWORD* base, DWORD* instance) {
+    wchar_t version[32]{};
+    DWORD bytes = sizeof(version);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                     L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, version, &bytes) == ERROR_SUCCESS)
+        *build = wcstoul(version, nullptr, 10);
+    auto read = [](const wchar_t* key, DWORD* out) {
+        DWORD n = sizeof(DWORD), value = 0;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"Start", RRF_RT_REG_DWORD,
+                         nullptr, &value, &n) == ERROR_SUCCESS) *out = value;
+    };
+    read(L"SYSTEM\\CurrentControlSet\\Services\\CaptureService", base);
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+    TOKEN_STATISTICS info{};
+    if (GetTokenInformation(token, TokenStatistics, &info, sizeof(info), &bytes)) {
+        wchar_t key[128]{};
+        swprintf_s(key, L"SYSTEM\\CurrentControlSet\\Services\\CaptureService_%lx",
+                   info.AuthenticationId.LowPart);
+        read(key, instance);
+    }
+    CloseHandle(token);
+}
+
 // Read the endpoint name without opening a stream.
 extern "C" void clip_microphone(wchar_t* out, size_t count) {
     Apartment apt;

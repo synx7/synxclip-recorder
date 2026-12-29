@@ -1,4 +1,5 @@
 //! Local Moments. Decode only visible tiles, on one worker, without maintaining a disk cache.
+mod native;
 use crate::cache::{Cache, FileKey};
 use crate::ui::{Model, display, timeline, txt};
 use rune::{AppHandle, Color, Drag, El, Phase, Pixels, ScrollSpec, SurfaceFit, Tx, col, el, row};
@@ -40,6 +41,15 @@ struct Clip {
     cover: Option<Pixels>,
     cover_visible: Flag,
 }
+impl Clip {
+    fn cancel(&self) {
+        self.visible.store(false, Ordering::Release);
+        self.cover_visible.store(false, Ordering::Release);
+    }
+    fn same_file(&self, other: &Self) -> bool {
+        self.path == other.path && self.modified == other.modified && self.size == other.size
+    }
+}
 
 #[derive(Default, Clone)]
 struct Meta {
@@ -55,6 +65,52 @@ struct Trim {
     exact: bool,
     saving: bool,
     strip: Option<Pixels>,
+    strip_request: Option<Request>,
+    /// What this save does to the source, fixed when the export starts.
+    committed: Option<Source>,
+}
+
+/// Cancels its decode when dropped, however the owner goes away.
+struct Request(Flag);
+impl Request {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// What happens to the original clip once a trim is saved.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Source {
+    Keep,
+    Recycle,
+    Backup,
+}
+impl Source {
+    fn new(replace: bool, recycle: bool) -> Self {
+        match (replace, recycle) {
+            (true, _) => Self::Backup,
+            (_, true) => Self::Recycle,
+            _ => Self::Keep,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "Original stays in place",
+            Self::Recycle => "Original goes to the Recycle Bin",
+            Self::Backup => "Original is kept in Originals",
+        }
+    }
+}
+impl Trim {
+    fn source(&self, recycle: bool) -> Source {
+        self.committed
+            .unwrap_or_else(|| Source::new(self.confirm, recycle))
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +124,7 @@ pub struct Library {
     generation: u64,
     poster: Option<Pixels>,
     trim: Option<Trim>,
+    pending_trim: Option<Request>,
     player: Option<rune::Player>,
     cursor: f64,
     playing: bool,
@@ -82,6 +139,7 @@ pub struct Library {
 }
 
 enum Job {
+    Inspect(PathBuf, Flag),
     Thumb(usize, PathBuf, Flag),
     Cover(usize, PathBuf, Flag),
     Poster(usize, PathBuf, Flag, f64),
@@ -115,7 +173,7 @@ impl Worker {
                     (Job::Poster(..), Job::Poster(..)) | (Job::Strip(..), Job::Strip(..))
                 )
         });
-        if matches!(job, Job::Poster(..) | Job::Strip(..)) {
+        if matches!(job, Job::Inspect(..) | Job::Poster(..) | Job::Strip(..)) {
             pending.push_front((generation, job));
         } else {
             pending.push_back((generation, job));
@@ -126,7 +184,8 @@ impl Worker {
 }
 impl Job {
     fn valid(&self) -> bool {
-        let (Self::Thumb(_, _, f)
+        let (Self::Inspect(_, f)
+        | Self::Thumb(_, _, f)
         | Self::Cover(_, _, f)
         | Self::Poster(_, _, f, _)
         | Self::Strip(_, _, f, _)) = self;
@@ -198,20 +257,22 @@ fn decode(
     (meta, pixels)
 }
 
-#[derive(Clone, Copy)]
+/// Identifies one revision of one clip. Unlike an index, it survives new saves.
+#[derive(Clone, PartialEq, Debug)]
+pub struct CoverId {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+    generation: u64,
+}
 pub struct Cover<'a> {
-    pub index: usize,
-    pub generation: u64,
+    pub id: CoverId,
     pub image: Option<&'a Pixels>,
 }
 impl Library {
     pub fn game_summary(&self, name: &str) -> (String, Option<Cover<'_>>) {
-        let mut clips = self
-            .clips
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.game == name);
-        let Some((i, first)) = clips.next() else {
+        let mut clips = self.clips.iter().filter(|c| c.game == name);
+        let Some(first) = clips.next() else {
             return ("No moments yet".into(), None);
         };
         let total = 1 + clips.count();
@@ -223,17 +284,26 @@ impl Library {
                 first.time
             ),
             Some(Cover {
-                index: i,
-                generation: self.generation,
+                id: CoverId {
+                    path: first.path.clone(),
+                    modified: first.modified,
+                    size: first.size,
+                    generation: self.generation,
+                },
                 image: first.cover.as_ref(),
             }),
         )
     }
-    pub fn cover_visible(&mut self, i: usize, g: u64, on: bool) {
-        if g != self.generation {
+    pub fn cover_visible(&mut self, id: &CoverId, on: bool) {
+        if id.generation != self.generation {
             return;
         }
-        let Some(c) = self.clips.get_mut(i) else {
+        let Some((i, c)) = self
+            .clips
+            .iter_mut()
+            .enumerate()
+            .find(|(_, c)| c.path == id.path && c.modified == id.modified && c.size == id.size)
+        else {
             return;
         };
         c.cover_visible.store(false, Ordering::Release);
@@ -259,12 +329,16 @@ impl Library {
         }
     }
     pub fn pause(&mut self) {
+        if self.pending_trim.take().is_some() {
+            self.note.clear();
+        }
         if let Some(p) = &self.player {
             p.pause();
         }
         self.playing = false;
     }
     pub fn leave(&mut self) {
+        self.pending_trim = None;
         if let Some(player) = self.player.take() {
             player.pause();
         }
@@ -358,8 +432,12 @@ impl Library {
         let Some(p) = &self.player else { return false };
         if let rune::PlayerState::Failed(_) = p.state() {
             self.leave();
-            self.trim = None;
-            self.note = "Player unavailable. Use Open to play externally.".into();
+            self.note = if self.trimming() {
+                "Playback unavailable. You can still trim and save."
+            } else {
+                "Player unavailable. Use Open to play externally."
+            }
+            .into();
             return true;
         }
         if !self.playing {
@@ -397,10 +475,7 @@ impl Library {
         self.request.store(false, Ordering::Release);
         self.leave();
         self.active.store(false, Ordering::Release);
-        for clip in &self.clips {
-            clip.visible.store(false, Ordering::Release);
-            clip.cover_visible.store(false, Ordering::Release);
-        }
+        self.clips.iter().for_each(Clip::cancel);
         let generation = self.generation.wrapping_add(1);
         *self = Self {
             generation,
@@ -435,14 +510,20 @@ impl Library {
         }
     }
     fn insert_saved(&mut self, clip: Clip) {
+        // A repeated notification must not drop images that are already shown.
+        if self.clips.iter().any(|c| c.same_file(&clip)) {
+            return;
+        }
         let selected = self.clips.get(self.index).map(|c| c.path.clone());
         self.total_bytes = self.total_bytes.saturating_add(clip.size);
         if let Some(i) = self.clips.iter().position(|c| c.path == clip.path) {
             let replaced = self.clips.remove(i);
+            replaced.cancel();
             self.total_bytes = self.total_bytes.saturating_sub(replaced.size);
         }
         let at = self.clips.partition_point(|c| c.modified > clip.modified);
         self.clips.insert(at, clip);
+        self.clips.iter().skip(500).for_each(Clip::cancel);
         self.clips.truncate(500);
         self.groups = group_by_day(&self.clips);
         self.revision = self.revision.wrapping_add(1);
@@ -493,8 +574,21 @@ impl Library {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
+                    if let Job::Inspect(path, flag) = job {
+                        if flag.load(Ordering::Acquire) {
+                            let info = probe_with(&path, Some(&flag));
+                            handle.update(move |m, _| {
+                                let mute = m.status.active && m.applied.audio & 1 != 0;
+                                if m.library.generation == generation {
+                                    m.library.finish_inspection(&path, &flag, info, mute);
+                                }
+                            });
+                        }
+                        continue;
+                    }
                     let cover = matches!(&job, Job::Cover(..));
                     let (i, path, flag, shape, position) = match job {
+                        Job::Inspect(..) => unreachable!(),
                         Job::Cover(i, p, f) | Job::Thumb(i, p, f) => (i, p, f, TILE, 0.),
                         Job::Poster(i, p, f, t) => (i, p, f, HERO, t),
                         Job::Strip(i, p, f, d) => (i, p, f, STRIP, d),
@@ -526,9 +620,6 @@ impl Library {
                         if let Some(meta) = meta
                             && meta.duration > 0.
                         {
-                            if l.index == i && l.note.starts_with("Waiting for video") {
-                                l.note.clear();
-                            }
                             c.meta = meta;
                         }
                         if cover {
@@ -539,11 +630,15 @@ impl Library {
                             if pixels.is_some() {
                                 l.poster = pixels;
                             } else {
-                                l.note = "Preview unavailable. Use Open to play externally.".into();
+                                if l.note.is_empty() && l.trim.is_none() {
+                                    l.note =
+                                        "Preview unavailable. Use Open to play externally.".into();
+                                }
                             }
                         } else if l.index == i
                             && let Some(t) = &mut l.trim
                         {
+                            t.strip_request = None;
                             t.strip = pixels;
                         }
                     });
@@ -597,29 +692,71 @@ impl Library {
         }
     }
 
+    fn finish_inspection(&mut self, path: &Path, flag: &Flag, info: Meta, mute: bool) {
+        if !self
+            .pending_trim
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(&r.0, flag))
+            || !self.clips.get(self.index).is_some_and(|c| c.path == path)
+        {
+            return;
+        }
+        self.pending_trim = None;
+        let clip = &mut self.clips[self.index];
+        if info.duration > 0. {
+            clip.meta = info;
+        }
+        if clip.meta.duration > 0. {
+            self.begin_trim(mute);
+        } else {
+            self.note =
+                "Can't read video duration. Check the file or install FFmpeg, then retry Trim."
+                    .into();
+        }
+    }
     fn begin_trim(&mut self, mute: bool) {
         let Some(c) = self.clips.get(self.index) else {
             return;
         };
         let end = c.meta.duration;
         if end <= 0. {
-            self.note = "Waiting for video duration from ffprobe.".into();
+            // The tile may be off-screen, cancelled or already failed.
+            // A click must own its own high-priority request and complete
+            // automatically, without a second click or a visible thumbnail.
+            if self.pending_trim.is_none() {
+                if let Some(worker) = &self.worker {
+                    let request = Request::new();
+                    worker.push(
+                        self.generation,
+                        Job::Inspect(c.path.clone(), request.0.clone()),
+                    );
+                    self.pending_trim = Some(request);
+                    self.note = "Reading clip duration...".into();
+                } else {
+                    self.note = "Clip library unavailable. Reopen Moments and retry Trim.".into();
+                }
+            }
             return;
         }
+        self.pending_trim = None;
         self.ensure_poster();
         let c = &self.clips[self.index];
         self.note.clear();
+        // The strip has its own lifetime. The poster outlives the editor.
+        let request = Request::new();
+        let flag = request.0.clone();
         self.trim = Some(Trim {
             // A stream copy can retain invisible frames back to the last IDR.
             // Re-encode by default so the saved range matches the preview.
             exact: true,
             end,
+            strip_request: Some(request),
             ..Default::default()
         });
         if let Some(w) = &self.worker {
             w.push(
                 self.generation,
-                Job::Strip(self.index, c.path.clone(), self.request.clone(), end),
+                Job::Strip(self.index, c.path.clone(), flag, end),
             );
         }
         self.open_player(mute);
@@ -752,7 +889,11 @@ fn group_by_day(clips: &[Clip]) -> Vec<Vec<usize>> {
 }
 
 fn helper(name: &str) -> Command {
-    let mut cmd = Command::new(name);
+    // A login-started app may have inherited PATH before WinGet updated it.
+    let mut cmd = std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("Microsoft/WinGet/Links").join(name))
+        .filter(|path| path.is_file())
+        .map_or_else(|| Command::new(name), Command::new);
     cmd.creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -844,6 +985,15 @@ fn probe(path: &Path) -> Meta {
     probe_with(path, None)
 }
 fn probe_with(path: &Path, flag: Option<&AtomicBool>) -> Meta {
+    let meta = ffprobe(path, flag);
+    if meta.duration > 0. {
+        return meta;
+    }
+    native::read(path, None, 0., flag, None)
+        .map(|r| r.0)
+        .unwrap_or_default()
+}
+fn ffprobe(path: &Path, flag: Option<&AtomicBool>) -> Meta {
     let Ok(out) = run_media(
         helper("ffprobe.exe")
             .args([
@@ -888,6 +1038,19 @@ fn frame(path: &Path, shape: (u32, u32), position: f64) -> Option<Vec<u8>> {
     frame_with(path, shape, position, None)
 }
 fn frame_with(
+    path: &Path,
+    (w, h): (u32, u32),
+    position: f64,
+    flag: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
+    let shape = (w, h);
+    ffmpeg_frame(path, shape, position, flag).or_else(|| {
+        native::read(path, Some(shape), position, flag, None)
+            .ok()
+            .map(|r| r.1)
+    })
+}
+fn ffmpeg_frame(
     path: &Path,
     (w, h): (u32, u32),
     position: f64,
@@ -1040,7 +1203,18 @@ fn export(path: &Path, start: f64, duration: f64, exact: bool) -> Result<PathBuf
         Duration::from_secs(1200),
         None,
     )
-    .map_err(|e| e.to_string())
+    .map(|_| ())
+    .or_else(|e| {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+        ) {
+            return Err(e.to_string());
+        }
+        // Render into the same exclusive temporary file. No change to the
+        // original is allowed until validation and publication have succeeded.
+        native::read(path, None, start, None, Some((&tmp, duration))).map(|_| ())
+    })
     .and_then(|_| {
         let actual = probe(&tmp).duration;
         if actual > 0. && (actual - duration).abs() <= 0.15 && frame(&tmp, TILE, 0.).is_some() {
@@ -1077,9 +1251,11 @@ fn save(m: &mut Model, replace_original: bool) {
     let path = l.clips[l.index].path.clone();
     let modified = l.clips[l.index].modified;
     let size = l.clips[l.index].size;
-    let recycle = m.applied.recycle && !replace_original;
+    let source = Source::new(replace_original, m.applied.recycle);
+    let recycle = source == Source::Recycle;
     let (a, d, exact, g) = (t.start, t.end - t.start, t.exact, l.generation);
     t.confirm = false;
+    t.committed = Some(source);
     t.saving = true;
     let cursor = l.cursor;
     l.leave();
@@ -1138,6 +1314,7 @@ fn save(m: &mut Model, replace_original: bool) {
                     if let Some(t) = &mut l.trim {
                         t.saving = false;
                         t.confirm = false;
+                        t.committed = None;
                     }
                     l.open_player(l.muted);
                 }
@@ -1311,7 +1488,7 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
         return el().size(w, h);
     };
     if let Some(t) = &l.trim {
-        return editor(l, c, t, w, h);
+        return editor(l, c, t, s.applied.recycle, w, h);
     }
     if let Some(p) = &l.player {
         return viewer(l, p, c, w, h);
@@ -1486,7 +1663,7 @@ fn viewer(l: &Library, p: &rune::Player, c: &Clip, w: f32, h: f32) -> El {
         )
         .child(button("back", "Done", 88., false, back).absolute(w - 128., h - 76.))
 }
-fn editor(l: &Library, c: &Clip, t: &Trim, w: f32, h: f32) -> El {
+fn editor(l: &Library, c: &Clip, t: &Trim, recycle: bool, w: f32, h: f32) -> El {
     let duration = c.meta.duration;
     let left = 40.;
     let width = (w - 2. * left).max(1.);
@@ -1630,7 +1807,12 @@ fn editor(l: &Library, c: &Clip, t: &Trim, w: f32, h: f32) -> El {
                     if w < 1050. { 43. } else { 66. },
                     WHITE,
                 ))
-                .child(txt(&format!("kept  ·  about {estimate}"), 14., GREY)),
+                .child(
+                    col()
+                        .gap(5.)
+                        .child(txt(&format!("kept  ·  about {estimate}"), 14., GREY))
+                        .child(txt(t.source(recycle).label(), 13., WHITE)),
+                ),
         )
         .child(
             button(
@@ -1874,6 +2056,140 @@ mod tests {
         l.clear();
         assert!(!l.deferred());
     }
+    fn clip(game: &str, n: u64) -> Clip {
+        make_clip(
+            UNIX_EPOCH + Duration::from_secs(n),
+            format!("{game} - Replay-{n}.mp4").into(),
+            n,
+            "",
+        )
+    }
+    #[test]
+    fn covers_follow_their_clip_when_saves_shift_indices() {
+        let (worker, _rx) = Worker::new();
+        let mut l = Library {
+            ready: true,
+            worker: Some(worker),
+            ..Default::default()
+        };
+        l.insert_saved(clip("A", 1));
+        l.insert_saved(clip("B", 2));
+        let id = |l: &Library, game| l.game_summary(game).1.unwrap().id;
+        let (a, b) = (id(&l, "A"), id(&l, "B"));
+        l.cover_visible(&a, true);
+        l.cover_visible(&b, true);
+        let old = l.clips.iter().find(|c| c.game == "B").unwrap();
+        let old = old.cover_visible.clone();
+
+        // B gets a new cover. A keeps its identity although its index moved.
+        l.insert_saved(clip("B", 3));
+        assert_eq!(id(&l, "A"), a);
+        assert_ne!(id(&l, "B"), b);
+        l.cover_visible(&b, false);
+        l.cover_visible(&id(&l, "B"), true);
+        assert!(!old.load(Ordering::Acquire));
+        let live: Vec<_> = l
+            .clips
+            .iter()
+            .filter(|c| c.cover_visible.load(Ordering::Acquire))
+            .map(|c| (c.game.as_str(), c.size))
+            .collect();
+        assert_eq!(live, [("B", 3), ("A", 1)]);
+
+        // A repeated notification keeps the image. A changed file does not.
+        let px = Pixels::from_rgba(1, 1, vec![255; 4]);
+        l.clips[0].cover = Some(px);
+        let before = id(&l, "B");
+        l.insert_saved(clip("B", 3));
+        assert!(l.clips[0].cover.is_some());
+        let shown = l.clips[0].cover_visible.clone();
+        l.insert_saved(Clip {
+            size: 9,
+            ..clip("B", 3)
+        });
+        assert!(l.clips[0].cover.is_none() && !shown.load(Ordering::Acquire));
+        assert_ne!(id(&l, "B"), before);
+        assert_eq!(l.total_bytes, 1 + 2 + 9);
+
+        let stale = id(&l, "A");
+        l.generation += 1;
+        l.cover_visible(&stale, false);
+        let a = l.clips.iter().find(|c| c.game == "A").unwrap();
+        assert!(a.cover_visible.load(Ordering::Acquire));
+    }
+    #[test]
+    fn trim_requests_duration_once_and_allows_retry_on_failure() {
+        let (worker, _rx) = Worker::new();
+        let mut l = Library {
+            clips: vec![clip("A", 1), clip("B", 2)],
+            worker: Some(worker),
+            ..Default::default()
+        };
+        l.begin_trim(false);
+        l.begin_trim(false);
+        let flag = l.pending_trim.as_ref().unwrap().0.clone();
+        let path = l.clips[0].path.clone();
+        assert_eq!(l.worker.as_ref().unwrap().pending.lock().unwrap().len(), 1);
+        l.finish_inspection(&path, &flag, Meta::default(), false);
+        assert!(l.note.contains("retry") && l.pending_trim.is_none());
+        l.begin_trim(false);
+        let second = l.pending_trim.as_ref().unwrap().0.clone();
+        l.select(1);
+        assert!(!second.load(Ordering::Acquire));
+        l.finish_inspection(
+            &path,
+            &second,
+            Meta {
+                duration: 20.,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!l.trimming() && l.clips[1].meta.duration == 0.);
+    }
+    #[test]
+    fn strip_decoding_stops_whenever_the_trim_ends() {
+        type End = fn(&mut Library);
+        let ends: [(&str, End); 5] = [
+            ("cancel", |l| l.close_view(None, PathBuf::new())),
+            ("select", |l| l.select(1)),
+            ("window closed", Library::clear),
+            ("player failed or saved", |l| l.trim = None),
+            ("trimmed again", |l| {
+                l.trim = Some(Trim {
+                    strip_request: Some(Request::new()),
+                    ..Default::default()
+                })
+            }),
+        ];
+        for (name, end) in ends {
+            let request = Request::new();
+            let strip = request.0.clone();
+            let mut l = Library {
+                clips: vec![clip("A", 2), clip("A", 1)],
+                trim: Some(Trim {
+                    strip_request: Some(request),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(strip.load(Ordering::Acquire));
+            end(&mut l);
+            assert!(!strip.load(Ordering::Acquire), "{name}");
+        }
+    }
+    #[test]
+    fn trim_states_what_happens_to_the_original() {
+        let mut t = Trim::default();
+        assert_eq!(t.source(false), Source::Keep);
+        assert_eq!(t.source(true), Source::Recycle);
+        t.confirm = true;
+        assert_eq!(t.source(true), Source::Backup);
+        // Editing the preference during an export must not change the label.
+        t.confirm = false;
+        t.committed = Some(Source::Keep);
+        assert_eq!(t.source(true), Source::Keep);
+    }
     #[test]
     fn replace_preserves_source_and_never_clobbers_backup() {
         let d = dir("backup");
@@ -1895,6 +2211,67 @@ mod tests {
         assert!(replace(&src, &dst).is_err());
         assert_eq!(fs::read(&src).unwrap(), b"edited");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
+    }
+    #[test]
+    #[ignore = "requires a synthetic replay in SYNXCLIP_TRIM_TEST"]
+    fn windows_trim_without_helpers() {
+        // Repeat the actual production path with neither the user's PATH nor
+        // WinGet aliases available. Environment changes never affect the parent.
+        if std::env::var_os("SYNXCLIP_NO_MEDIA_TOOLS").is_none() {
+            let folder = dir("standalone");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("SYNXCLIP_NO_MEDIA_TOOLS", "1")
+                .env("LOCALAPPDATA", &folder)
+                .env("PATH", &folder)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let d = dir("native");
+        let src = d.join("Fortnite - Replay-123.mp4");
+        fs::copy(
+            std::env::var_os("SYNXCLIP_TRIM_TEST").expect("synthetic replay path"),
+            &src,
+        )
+        .unwrap();
+        let original = fs::read(&src).unwrap();
+        assert_eq!(ffprobe(&src, None).duration, 0.);
+        let info = probe(&src);
+        let thumb = frame(&src, TILE, 1.).unwrap();
+        eprintln!("Windows duration {} {}", info.duration, info.description);
+        assert!(info.duration > 6. && thumb.len() == 320 * 180 * 4);
+        let strip = frame(&src, STRIP, info.duration).unwrap();
+        assert_eq!(strip.len(), 1280 * 72 * 4);
+        let dst = export(&src, 1.25, 3.5, true).unwrap();
+        let actual = probe(&dst);
+        eprintln!(
+            "Windows saved duration {} {}",
+            actual.duration, actual.description
+        );
+        assert!((actual.duration - 3.5).abs() < 0.15);
+        assert_eq!(fs::read(&src).unwrap(), original);
+        let (worker, _rx) = Worker::new();
+        let mut l = Library {
+            clips: vec![Clip {
+                path: src.clone(),
+                ..Default::default()
+            }],
+            worker: Some(worker),
+            ..Default::default()
+        };
+        l.begin_trim(true);
+        let flag = l.pending_trim.as_ref().unwrap().0.clone();
+        let end = info.duration;
+        l.finish_inspection(&src, &flag, info, true);
+        assert!(l.trimming() && l.trim.as_ref().unwrap().end == end && l.pending_trim.is_none());
+        l.close_view(None, PathBuf::new());
     }
     #[test]
     #[ignore = "requires local FFmpeg and ffprobe"]

@@ -316,6 +316,19 @@ fn capture(s: &Model) -> El {
         .child(number(s, Edit::Height, d.height as i32).absolute(544., 694.))
         .child(label("Frame rate", 0., 870.))
         .child(label("Quality", 0., 1029.));
+    if s.status.active && s.applied != s.draft {
+        page = page.child(
+            txt(
+                &format!(
+                    "Recording at {} FPS. Video changes apply after stopping replay.",
+                    s.applied.fps
+                ),
+                14.,
+                GREY,
+            )
+            .absolute(148., 870.),
+        );
+    }
     let mut x = 0.;
     let presets = [30, 60, 120, 144, 240];
     for fps in presets {
@@ -444,9 +457,9 @@ fn replay(s: &Model) -> El {
     let value = format!("{}:{:02}", length / 60, length % 60);
     let x = TRACK * length as f32 / 300.;
     let info = if d.expected_bytes() > d.cap() {
-        "384 MiB limit may shorten replay".to_owned()
+        format!("About {}s at the 384 MiB limit", d.estimated_seconds())
     } else {
-        format!("uses {} MB of memory", d.expected_bytes() / 1000000)
+        format!("Estimated replay data: {} MB", d.expected_bytes() / 1000000)
     };
     let mut panel = el()
         .child(label("Replay length", 0., 10.))
@@ -558,7 +571,15 @@ fn audio(s: &Model) -> El {
         }
         if i == 1 {
             line = line.child(el().w(12.)).child(txt(
-                &s.prefs.microphone,
+                if s.status.active && s.status.live_mic != (enabled && db > -60) {
+                    if s.status.live_mic {
+                        "Mic live - applying mute"
+                    } else {
+                        "Mic off - applying change"
+                    }
+                } else {
+                    &s.prefs.microphone
+                },
                 14.,
                 if enabled { GREY } else { "#404040" },
             ))
@@ -1180,6 +1201,32 @@ mod tests {
             assert_eq!(saved.fps, 60);
             assert_eq!(rt.state.draft.fps, 120);
             assert!(rx.try_iter().all(|cmd| matches!(cmd, Command::Bind(_))));
+            // Exercise the UI -> settings file -> engine path, including the
+            // original bug where a pending FPS edit swallowed the mute.
+            let m = &mut rt.state;
+            m.draft.audio = 3;
+            m.draft.recycle = true;
+            m.changed();
+            assert!(matches!(rx.try_recv(), Ok(Command::Apply(s)) if s.audio == 3 && s.fps == 60));
+            m.draft.gains[1] = -60;
+            m.draft.recycle = false;
+            m.changed();
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::Apply(s)) if s.gains[1] == -60 && !s.recycle)
+            );
+            m.draft.audio = 1;
+            m.changed();
+            assert!(matches!(rx.try_recv(), Ok(Command::Apply(s)) if s.audio == 1));
+            let saved = Settings::load();
+            assert_eq!(
+                (saved.fps, saved.audio, saved.gains[1], saved.recycle),
+                (60, 1, -60, false)
+            );
+            assert_eq!(m.draft.fps, 120);
+            m.prefs.edit = Some(Edit::Key(0));
+            m.cancel_edit();
+            m.shortcut_toggle();
+            assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
         }
     }
     #[test]

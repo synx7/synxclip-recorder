@@ -229,22 +229,24 @@ impl Settings {
     pub fn expected_bytes(&self) -> usize {
         (self.kbps as usize + if self.audio != 0 { 160 } else { 0 }) * 125 * self.seconds as usize
     }
-    pub fn compatible(&self, other: &Self) -> bool {
-        (
-            self.fps,
-            self.audio,
-            self.kbps,
-            self.speed,
-            self.height,
-            self.desktop,
-        ) == (
-            other.fps,
-            other.audio,
-            other.kbps,
-            other.speed,
-            other.height,
-            other.desktop,
-        )
+    pub fn estimated_seconds(&self) -> u32 {
+        let per_second = self.expected_bytes() / self.seconds.max(1) as usize;
+        self.seconds.min((self.cap() / per_second.max(1)) as u32)
+    }
+    // Only video format and switching between desktop/game need a restart.
+    // All other edits, including disabling a microphone, must reach the engine.
+    pub fn while_recording(&self, active: &Self) -> Self {
+        let mut next = self.clone();
+        next.fps = active.fps;
+        next.kbps = active.kbps;
+        next.speed = active.speed;
+        next.height = active.height;
+        next.desktop = active.desktop;
+        if next.desktop {
+            next.auto = false;
+            next.on_launch = false;
+        }
+        next
     }
     pub fn load() -> Self {
         // The previous recorder profile is read-only. All subsequent changes go
@@ -294,11 +296,9 @@ impl Settings {
                 .and_then(|list| list.iter().find(|g| g["record"] == true))
             && let Some(path) = game["exe_path"].as_str()
         {
-            s.game = PathBuf::from(path);
-            // An imported Clip target is only a suggestion. Keep recording off
-            // until the user explicitly enables automatic capture or confirms a
-            // locally discovered install.
-            s.manual_start = true;
+            // A legacy suggestion is visible in Games, but is never a
+            // capture or preview target until explicitly enabled.
+            s.set_game(PathBuf::from(path), false);
         }
         s
     }
@@ -380,7 +380,7 @@ impl Settings {
     pub fn enabled_games(&self) -> impl Iterator<Item = &PathBuf> {
         std::iter::once(&self.game)
             .chain(&self.other_games)
-            .filter(|p| p.is_absolute())
+            .filter(|p| p.is_absolute() && !self.disabled_games.iter().any(|d| same_game(d, p)))
     }
     pub fn games(&self) -> impl Iterator<Item = &PathBuf> {
         self.enabled_games().chain(&self.disabled_games)
@@ -499,6 +499,47 @@ mod tests {
         assert_eq!(library_path(dir.clone()), previous);
         fs::remove_dir(previous).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn pending_video_does_not_defer_audio_storage_or_exclusions() {
+        let mut live = Settings {
+            audio: 3,
+            recycle: true,
+            ..Default::default()
+        };
+        live.set_game(PathBuf::from(r"C:\Game.exe"), true);
+        let mut draft = live.clone();
+        draft.fps = 120;
+        draft.height = 1440;
+        draft.gains[1] = -60;
+        draft.audio = 1;
+        draft.recycle = false;
+        draft.folder = Some(PathBuf::from(r"C:\Clips"));
+        draft.set_game(live.game.clone(), false);
+        let next = draft.while_recording(&live);
+        assert_eq!((next.fps, next.height), (60, 0));
+        assert_eq!((next.audio, next.gains[1]), (1, -60));
+        assert!(!next.recycle && next.folder == draft.folder);
+        assert!(next.enabled_games().next().is_none());
+    }
+    #[test]
+    fn legacy_suggestion_stays_excluded_after_discovery() {
+        let mut s = Settings::default();
+        let old = PathBuf::from(r"C:\old.exe");
+        let new = PathBuf::from(r"C:\new.exe");
+        s.set_game(old.clone(), false);
+        assert!(!s.preview_allowed());
+        s.include_detected([&new, &old]);
+        assert!(s.auto);
+        assert_eq!(s.enabled_games().collect::<Vec<_>>(), [&new]);
+    }
+    #[test]
+    fn replay_estimate_accounts_for_ceiling() {
+        let mut s = Settings::default();
+        assert_eq!(s.estimated_seconds(), 30);
+        s.seconds = 300;
+        s.kbps = 37325;
+        assert_eq!(s.estimated_seconds(), 85);
     }
     #[test]
     fn game_rules_round_trip_without_enabling_disabled_games() {

@@ -97,19 +97,13 @@ fn main() {
     let (tx, rx) = mpsc::channel();
     let first = !test && installer::first_run();
     let (ready, configured) = mpsc::channel();
-    let mut discover_later = false;
+    // Scan launcher libraries on the worker only after setup has finished.
     let cfg = if test {
         Settings::default()
     } else {
-        let mut cfg = Settings::load();
-        // Saved automatic targets can start without waiting for launcher drives.
-        discover_later = cfg.auto && !cfg.desktop && cfg.game.is_absolute();
-        if !discover_later {
-            let installed = catalog::scan(None);
-            cfg.include_detected(installed.iter().map(|g| &g.path));
-        }
-        cfg
+        Settings::load()
     };
+    let discover_later = !test;
     let mut spec = AppSpec::without_init("synxclip", (1280., 800.), ui::view);
     spec.poll = Some(ui::poll);
     spec.on_key = Some(ui::on_key);
@@ -150,7 +144,7 @@ fn main() {
         .titlebar(rune::Titlebar::new(46.0).controls(false))
         .on_close_request(|s, tx| {
             use synxclip::settings::Close;
-            s.library.pause();
+            s.suspend_window();
             if s.setup.is_some() {
                 tx.quit();
                 return rune::CloseResponse::Defer;
@@ -179,7 +173,7 @@ fn main() {
         })
         .keep_running()
         .release_gpu_when_closed()
-        .release_gpu_when_minimized(Duration::from_secs(30));
+        .release_gpu_when_minimized(Duration::from_secs(5));
     let refresh = app.handle();
     app = app.on_window(move |_| {
         let callback = refresh.clone();
@@ -190,8 +184,8 @@ fn main() {
             }
             m.reload();
             m.window_opened();
+            m.resume_catalog();
             m.update_preview();
-            m.load_catalog();
         });
     });
     let handle = app.handle();

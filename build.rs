@@ -25,6 +25,7 @@ fn main() {
             "native/signature.cpp",
             "native/audio.cpp",
             "native/preferences.cpp",
+            "native/media.cpp",
         ])
         .compile("capture");
     for lib in [
@@ -34,6 +35,7 @@ fn main() {
         "d3d11",
         "dxgi",
         "mfplat",
+        "mfreadwrite",
         "mf",
         "mfuuid",
         "ole32",

@@ -323,8 +323,18 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
         if (source > 0 && (source & 2)) update(mic, true, mic_retry, origin, 0);
         int64_t pos = 0;
         for (;;) {
-            if (source_now(ctx) != source)
-                return 1; // Rust reopens only the affected endpoint.
+            const int requested = source_now(ctx);
+            if (requested != source) {
+                // Keep the AAC clock and the unchanged endpoint alive. A
+                // deliberate switch is not a device failure and needs no backoff.
+                if ((requested ^ source) & 1) { system.reset(); system_retry = 0; }
+                if ((requested ^ source) & 2) { mic.reset(); mic_retry = 0; }
+                source = requested;
+                if (!source) {
+                    if (status) status(ctx, "");
+                    break;
+                }
+            }
             const bool done = stop(ctx) != 0;
             const int64_t time = now();
             const int64_t wait = origin + ticks(pos + block + delay) - time;
@@ -353,6 +363,7 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
             }
             stage = "AAC encoding";
             for (; pos + block <= until; pos += block) {
+                if (source_now(ctx) != source) break;
                 Pcm pcm;
                 const auto levels = gains(ctx);
                 for (int i = 0; i < block; ++i) {

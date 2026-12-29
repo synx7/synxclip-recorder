@@ -38,9 +38,6 @@ pub enum Command {
     Demand(Demand),
     FrameReady,
     Apply(Settings),
-    /// Runtime-safe settings that must take effect even while a restart-only
-    /// video change is pending.
-    Gains([i32; 2]),
     #[cfg(test)]
     TestHotkey,
     #[cfg(test)]
@@ -57,6 +54,7 @@ pub enum Command {
 #[derive(Default, Clone, PartialEq)]
 pub struct Status {
     pub active: bool,
+    pub live_mic: bool,
     pub target: std::path::PathBuf,
     pub preview_target: std::path::PathBuf,
     pub preview_error: bool,
@@ -66,12 +64,35 @@ pub struct Status {
     pub seconds: f64,
     pub bytes: usize,
     pub note: String,
+    pub details: String,
     pub audio_warning: String,
-    pub result: String,
+    pub result: SaveOutcome,
     pub saving: bool,
     pub key: String,
     pub toggle_key: String,
     pub hook: bool,
+}
+
+#[derive(Default, Clone, PartialEq)]
+pub enum SaveOutcome {
+    #[default]
+    None,
+    Unavailable,
+    Busy,
+    Writing(&'static str),
+    Failed(String),
+    Saved,
+}
+impl SaveOutcome {
+    pub fn notice(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable => Some("Start replay to save a clip."),
+            Self::Busy => Some("Two replays are saving. Please wait."),
+            Self::Writing(msg) => Some(msg),
+            Self::Failed(msg) => Some(msg),
+            Self::Saved | Self::None => None,
+        }
+    }
 }
 
 impl Status {
@@ -127,6 +148,31 @@ fn log_engine_error(message: &str) {
         let _ = writeln!(log, "{seconds} {message}");
     }
 }
+fn target_allowed(cfg: &Settings, target: &std::path::Path) -> bool {
+    cfg.desktop
+        || cfg
+            .enabled_games()
+            .any(|game| windows::same_path(game, target))
+}
+// Only known temporary GPU and watchdog failures may start another
+// automatic session. Windows cancellation, denied access and service errors
+// must wait for an explicit start.
+fn retry_delay(note: &str, attempts: u32) -> Option<Duration> {
+    (attempts < 3
+        && [
+            "0x800705B4",
+            "0x887A0005",
+            "0x887A0006",
+            "0x887A0007",
+            "0x887A0020",
+        ]
+        .iter()
+        .any(|code| note.contains(code)))
+    .then(|| Duration::from_secs(1 << attempts))
+}
+fn mic_enabled(cfg: &Settings) -> bool {
+    cfg.audio & 2 != 0 && cfg.gains[1] > -60
+}
 pub fn run(
     ui: AppHandle<Model>,
     rx: Receiver<Command>,
@@ -148,22 +194,28 @@ fn run_in(
     mut indicator: impl FnMut(ReplayIndicator),
 ) {
     let mut events = Some(windows::Listener::spawn(tx.clone(), cfg.keys));
-    // Queue auto-start only after the listener has reported hotkey and event-hook availability.
-    if (cfg.auto || cfg.on_launch) && !cfg.desktop && cfg.game.is_absolute() {
-        let _ = tx.send(Command::Arm(cfg));
-        if discover_later {
-            let notify = tx.clone();
-            thread::spawn(move || {
-                let paths = crate::catalog::scan(None)
-                    .into_iter()
-                    .map(|g| g.path)
-                    .collect();
-                let _ = notify.send(Command::Detected(paths));
-            });
-        }
+    let startup = (cfg.auto || cfg.on_launch) && !cfg.desktop && cfg.game.is_absolute();
+    let mut initial_discovery =
+        (discover_later && !startup && !cfg.manual_start && !cfg.desktop).then(|| cfg.clone());
+    if discover_later && !cfg.desktop {
+        let notify = tx.clone();
+        thread::spawn(move || {
+            let paths = crate::catalog::scan(None)
+                .into_iter()
+                .map(|g| g.path)
+                .collect();
+            let _ = notify.send(Command::Detected(paths));
+        });
     }
     let mut state = Status::default();
-    let mut armed: Option<Settings> = None;
+    let mut armed = startup.then_some(cfg);
+    if startup {
+        let _ = tx.send(Command::Foreground);
+    }
+    let mut attempts = 0;
+    let mut resume_at: Option<std::time::Instant> = None;
+    // Keep at most one stopped session until the same game has fresh video.
+    let mut fallback: Option<(std::path::PathBuf, Session)> = None;
     let mut session: Option<Session> = None;
     // A visible, unarmed game preview has no encoder, audio or replay history.
     let mut preview_cfg: Option<Settings> = None;
@@ -182,21 +234,21 @@ fn run_in(
     loop {
         let cmd =
             if session.is_some() || (demand.preview && preview_cfg.is_some()) || armed.is_some() {
-                match rx.recv_timeout(
-                    if session.is_none() && idle.is_none() && state.hook && !retry {
-                        // Foreground changes wake the worker immediately. Keep a fallback
-                        // for games opened in the background or before their title exists.
-                        Duration::from_secs(4)
-                    } else if demand.wants(state.source())
-                        && ui.is_visible()
-                        && ui.is_minimized() != Some(true)
-                        && (!state.target.as_os_str().is_empty() || idle.is_some())
-                    {
-                        Duration::from_millis(500)
-                    } else {
-                        Duration::from_secs(1)
-                    },
-                ) {
+                match rx.recv_timeout(if resume_at.is_some() {
+                    Duration::from_secs(1)
+                } else if session.is_none() && idle.is_none() && state.hook && !retry {
+                    // Foreground changes wake the worker immediately. Keep a fallback
+                    // for games opened in the background or before their title exists.
+                    Duration::from_secs(4)
+                } else if demand.wants(state.source())
+                    && ui.is_visible()
+                    && ui.is_minimized() != Some(true)
+                    && (!state.target.as_os_str().is_empty() || idle.is_some())
+                {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(1)
+                }) {
                     Ok(c) => Some(c),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -245,6 +297,10 @@ fn run_in(
                 if cfg != preview_cfg {
                     idle = None;
                     state.preview_target.clear();
+                    if state.preview_error {
+                        state.details.clear();
+                        state.note.clear();
+                    }
                     declined = None;
                     preview_cfg = cfg;
                 }
@@ -265,57 +321,78 @@ fn run_in(
                 {
                     discover = session.is_none();
                 }
+                if let Some(mut pending) = initial_discovery.take()
+                    && pending.include_detected(&paths)
+                    && pending.auto
+                    && armed.is_none()
+                {
+                    armed = Some(pending);
+                    idle = None;
+                    state.preview_target.clear();
+                    discover = true;
+                }
                 ui.update(move |m, _| {
-                    m.applied.include_detected(&paths);
+                    let added = m.applied.include_detected(&paths);
                     m.draft.include_detected(&paths);
+                    if added {
+                        m.update_preview();
+                    }
                 });
             }
-            Some(Command::Apply(cfg))
-                if armed
-                    .as_ref()
-                    .is_some_and(|s| session.is_none() || s.compatible(&cfg)) =>
-            {
-                if let Some(s) = &session {
-                    s.resize(&cfg);
-                }
-                discover = session.is_none() && cfg.auto;
-                if session.is_none() && !cfg.auto {
-                    armed = None;
-                } else {
-                    armed = Some(cfg);
-                }
-            }
             Some(Command::Apply(cfg)) => {
-                // Keep the live capture parameters stable, but apply policy and
-                // other runtime-safe values immediately. This prevents a game
-                // exclusion, microphone mute, folder or recycle edit from being
-                // stranded behind a pending FPS/encoder restart.
+                // A disarm can fall straight through to idle preview before
+                // the profile write completes and the UI sends Preview.
+                if preview_cfg.as_ref().is_some_and(|old| {
+                    !cfg.preview_allowed()
+                        || old.game != cfg.game
+                        || old.other_games != cfg.other_games
+                        || old.disabled_games != cfg.disabled_games
+                        || old.hide_game_border != cfg.hide_game_border
+                }) {
+                    idle = None;
+                    state.preview_target.clear();
+                    declined = None;
+                    preview_cfg = cfg.preview_allowed().then(|| cfg.clone());
+                }
+                if initial_discovery.is_some() {
+                    initial_discovery = (!cfg.manual_start && !cfg.desktop).then(|| cfg.clone());
+                }
                 if let Some(current) = armed.as_mut() {
-                    current.game = cfg.game.clone();
-                    current.other_games = cfg.other_games.clone();
-                    current.disabled_games = cfg.disabled_games.clone();
-                    current.auto = cfg.auto;
-                    current.manual_start = cfg.manual_start;
-                    current.on_launch = cfg.on_launch;
-                    current.folder = cfg.folder.clone();
-                    current.recycle = cfg.recycle;
-                    current.sound = cfg.sound;
-                    current.notify = cfg.notify;
-                    current.gains = cfg.gains;
-                    current.audio = cfg.audio;
+                    let next = if session.is_some() {
+                        cfg.while_recording(current)
+                    } else {
+                        cfg
+                    };
                     if let Some(s) = &session {
-                        s.set_gains(&cfg);
-                        s.set_audio(&cfg);
+                        s.resize(&next);
+                        if current.audio != next.audio {
+                            s.set_audio(&next);
+                        }
                     }
-                    discover = false;
-                }
-            }
-            Some(Command::Gains(gains)) => {
-                if let Some(s) = &session {
-                    s.set_gains_values(gains);
-                }
-                if let Some(cfg) = armed.as_mut() {
-                    cfg.gains = gains;
+                    *current = next;
+                    // Revoke on the engine thread before the next queued save,
+                    // regardless of the UI's last published active status.
+                    if session
+                        .as_ref()
+                        .is_some_and(|s| s.hwnd != 0 && !target_allowed(current, &state.target))
+                    {
+                        session = None;
+                        state.note.clear();
+                    }
+                    if fallback
+                        .as_ref()
+                        .is_some_and(|(path, _)| !target_allowed(current, path))
+                    {
+                        fallback = None;
+                        resume_at = None;
+                        attempts = 0;
+                    }
+                    if session.is_none() {
+                        discover = current.auto;
+                        if !current.auto {
+                            armed = None;
+                        }
+                    }
                 }
             }
             Some(Command::Bind(keys)) => {
@@ -332,36 +409,47 @@ fn run_in(
                 declined = None;
                 state.preview_target.clear();
                 armed = Some(s);
+                state.details.clear();
                 state.note.clear();
-                state.result.clear();
+                state.result = SaveOutcome::None;
+                initial_discovery = None;
+                attempts = 0;
+                resume_at = None;
+                fallback = None;
                 discover = true;
             }
             Some(Command::Stop) => {
+                initial_discovery = None;
+                resume_at = None;
+                attempts = 0;
+                fallback = None;
                 armed = None;
                 session = None;
+                state.details.clear();
                 state.note.clear();
             }
             Some(Command::Save) => {
                 if outstanding >= 2 {
-                    state.result = "Two replays are saving. Please wait.".into();
-                } else if let Some(s) = &session {
+                    state.result = SaveOutcome::Busy;
+                } else if let Some(s) = fallback.as_ref().map(|(_, s)| s).or(session.as_ref()) {
                     match s.pending_save() {
                         Ok(finish) => {
                             state.saving = true;
                             outstanding += 1;
-                            state.result = if outstanding == 2 {
+                            state.result = SaveOutcome::Writing(if outstanding == 2 {
                                 "Second replay queued."
                             } else {
                                 "Saving replay..."
-                            }
-                            .into();
+                            });
                             let done = tx.clone();
                             let path = armed
                                 .as_ref()
                                 .and_then(|a| a.folder.clone())
                                 .unwrap_or_else(|| output.clone());
                             let feedback = armed.as_ref().map(|a| (a.sound, a.notify));
-                            let title = if state.target.as_os_str().is_empty() {
+                            let title = if let Some((path, _)) = &fallback {
+                                Settings::game_name(path)
+                            } else if state.target.as_os_str().is_empty() {
                                 armed.as_ref().map(Settings::name).unwrap_or_default()
                             } else {
                                 Settings::game_name(&state.target)
@@ -401,10 +489,10 @@ fn run_in(
                                 })));
                             }));
                         }
-                        Err(e) => state.result = format!("Save failed: {e}"),
+                        Err(e) => state.result = SaveOutcome::Failed(format!("Save failed: {e}")),
                     }
                 } else {
-                    state.result = "Start replay to save a clip.".into();
+                    state.result = SaveOutcome::Unavailable;
                 }
             }
             Some(Command::Saved(result)) => {
@@ -412,11 +500,6 @@ fn run_in(
                 state.saving = outstanding != 0;
                 state.result = match result {
                     Ok((path, metadata)) => {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
                         if ui.is_visible() {
                             ui.update(move |m, _| {
                                 if path.parent() == Some(m.applied.directory().as_path()) {
@@ -427,12 +510,16 @@ fn run_in(
                                 }
                             });
                         }
-                        format!("Saved {name}")
+                        if let SaveOutcome::Failed(_) = &state.result {
+                            state.result.clone()
+                        } else {
+                            SaveOutcome::Saved
+                        }
                     }
-                    Err(e) => format!("Save failed: {e}"),
+                    Err(e) => SaveOutcome::Failed(format!("Save failed: {e}")),
                 };
-                if state.saving && !state.result.starts_with("Save failed") {
-                    state.result = "Saving queued replay...".into();
+                if state.saving && !matches!(state.result, SaveOutcome::Failed(_)) {
+                    state.result = SaveOutcome::Writing("Saving queued replay...");
                 }
                 if !state.saving
                     && let Some(t) = writer.take()
@@ -444,9 +531,7 @@ fn run_in(
             _ => {}
         }
         if let (Some(s), Some(cfg)) = (&mut session, &armed) {
-            let still_allowed = cfg
-                .enabled_games()
-                .any(|game| windows::same_path(game, &state.target));
+            let still_allowed = target_allowed(cfg, &state.target);
             let target_alive = (cfg!(test) && s.hwnd == 0)
                 || cfg.desktop
                 || (still_allowed && windows::still_target(s.hwnd, &state.target));
@@ -455,27 +540,64 @@ fn run_in(
                     declined = Some(s.hwnd);
                 }
                 let success = s.stop();
-                state.note = if success { String::new() } else { s.note() };
-                // A failed startup is retryable while the same eligible game is
-                // still present. Explicit Stop and a clean completed session
-                // remain final, so auto capture does not get disarmed by one
-                // transient Windows or encoder error.
-                if (!success && !(cfg.auto && target_alive))
-                    || (success && (!cfg.auto || target_alive))
+                (state.note, state.details) = if success {
+                    Default::default()
+                } else {
+                    windows::capture_details(
+                        &s.note(),
+                        if cfg.desktop { "desktop" } else { "game" },
+                    )
+                };
+                let stopped = session.take().unwrap();
+                if !target_alive && cfg.auto {
+                    fallback = None;
+                    attempts = 0;
+                    discover = true;
+                } else if !success
+                    && cfg.auto
+                    && !cfg.desktop
+                    && target_alive
+                    && let Some(delay) = retry_delay(&state.note, attempts)
                 {
+                    if stopped.stats().0 > 0. {
+                        fallback = Some((state.target.clone(), stopped));
+                    }
+                    attempts += 1;
+                    resume_at = Some(std::time::Instant::now() + delay);
+                    discover = false;
+                } else {
+                    fallback = None;
                     armed = None;
                 }
-                session = None;
-                discover = armed.is_some();
             }
         }
         if session.is_none() {
             state.target.clear();
         }
-        if discover && let Some(s) = &armed {
+        if armed.is_none() {
+            resume_at = None;
+            fallback = None;
+        }
+        if let Some(deadline) = resume_at {
+            discover = std::time::Instant::now() >= deadline;
+            if discover {
+                resume_at = None;
+            }
+        }
+        if discover
+            && session.is_none()
+            && let Some(s) = &armed
+        {
             if s.desktop && !s.auto {
                 session = Some(Session::start(usize::MAX, s));
             } else if let Some((hwnd, game)) = windows::find(s) {
+                if fallback
+                    .as_ref()
+                    .is_some_and(|(p, _)| !windows::same_path(p, &game))
+                {
+                    fallback = None;
+                    attempts = 0;
+                }
                 state.target = game;
                 session = Some(Session::start(hwnd, s));
             } else if !s.auto {
@@ -503,6 +625,11 @@ fn run_in(
                     // Don't repeatedly reopen a source closed by Windows.
                     if alive && s.finished() {
                         declined = Some(s.hwnd);
+                        let note = s.note();
+                        if note.contains("(0x") {
+                            (state.note, state.details) =
+                                windows::capture_details(&note, "game preview");
+                        }
                     }
                     idle = None;
                     state.preview_target.clear();
@@ -525,6 +652,7 @@ fn run_in(
             .or(idle.as_ref())
             .is_some_and(|s| windows::minimized(s.hwnd));
         state.active = session.is_some();
+        state.live_mic = state.active && armed.as_ref().is_some_and(mic_enabled);
         state.audio_warning = session
             .as_ref()
             .map(Session::audio_warning)
@@ -539,6 +667,13 @@ fn run_in(
             last_indicator = current;
         }
         if let (Some(s), Some(buffer)) = (&session, stats) {
+            if buffer.0 > 0. {
+                fallback = None;
+            }
+            if buffer.0 >= 4. {
+                attempts = 0;
+            }
+            state.details.clear();
             state.note = s.note();
             state.height = s.height();
             if (visible && demand.timeline) || !previous.active {
@@ -559,16 +694,12 @@ fn run_in(
                 })
             });
         }
-        if (state.note != previous.note && !state.active && !state.note.is_empty())
-            || (state.result != previous.result && state.result.starts_with("Save failed"))
-        {
-            log_engine_error(
-                if state.result.starts_with("Save failed") || state.note.is_empty() {
-                    &state.result
-                } else {
-                    &state.note
-                },
-            );
+        if state.note != previous.note && !state.active && !state.note.is_empty() {
+            log_engine_error(if state.details.is_empty() {
+                &state.note
+            } else {
+                &state.details
+            });
         }
         if previous != state {
             publish(&ui, &state);
@@ -582,12 +713,51 @@ fn run_in(
 }
 
 #[test]
+fn retry_is_bounded_and_respects_user_and_system_denials() {
+    for code in ["0x80070005", "0x800704C7", "0x80070422", "0x80070057", ""] {
+        assert_eq!(retry_delay(code, 0), None);
+    }
+    for i in 0..3 {
+        assert_eq!(
+            retry_delay("0x800705B4", i),
+            Some(Duration::from_secs(1 << i))
+        );
+    }
+    assert_eq!(retry_delay("0x887A0005", 3), None);
+}
+#[test]
+fn save_notices_are_explicit() {
+    assert!(
+        SaveOutcome::Unavailable
+            .notice()
+            .unwrap()
+            .contains("Start replay")
+    );
+    assert!(SaveOutcome::Busy.notice().is_some());
+    assert!(SaveOutcome::Saved.notice().is_none());
+}
+#[test]
 fn tray_waits_for_buffered_video() {
     use ReplayIndicator::*;
     assert_eq!(ReplayIndicator::from_session(None, false), Off);
     assert_eq!(ReplayIndicator::from_session(None, true), Waiting);
     assert_eq!(ReplayIndicator::from_session(Some(0.0), false), Starting);
     assert_eq!(ReplayIndicator::from_session(Some(0.016), false), Buffering);
+}
+
+#[test]
+fn target_policy_rejects_revoked_games_but_allows_desktop() {
+    let mut cfg = Settings {
+        game: std::path::PathBuf::from(r"C:\Games\Example.exe"),
+        ..Settings::default()
+    };
+    let target = std::path::Path::new(r"c:\games\example.exe");
+    assert!(target_allowed(&cfg, target));
+    cfg.disabled_games.push(cfg.game.clone());
+    cfg.game.clear();
+    assert!(!target_allowed(&cfg, target));
+    cfg.desktop = true;
+    assert!(target_allowed(&cfg, target));
 }
 
 #[test]

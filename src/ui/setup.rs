@@ -12,10 +12,27 @@ impl Setup {
     pub fn new(ready: Sender<Option<Settings>>) -> Self {
         Self {
             step: 0,
-            startup: true,
+            startup: std::fs::read(crate::installer::setup_pending())
+                .as_deref()
+                .ok()
+                != Some(b"off"),
             ready,
         }
     }
+}
+fn finish_setup(
+    pending: &std::path::Path,
+    startup: bool,
+    save: impl FnOnce() -> std::io::Result<()>,
+    register: impl FnOnce(bool) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // A profile alone cannot indicate completion. Preserve the user's startup
+    // choice until both the profile and registration have succeeded.
+    std::fs::create_dir_all(pending.parent().unwrap())?;
+    std::fs::write(pending, if startup { "on" } else { "off" })?;
+    save()?;
+    register(startup)?;
+    std::fs::remove_file(pending)
 }
 fn back(m: &mut Model) {
     let s = m.setup.as_mut().unwrap();
@@ -33,21 +50,15 @@ fn next(m: &mut Model) {
         cfg.auto = false;
         cfg.on_launch = false;
     }
-    // Keep a marker until every setup side effect succeeds. A failed startup
-    // registration must reopen the wizard instead of looking configured merely
-    // because settings.json was written.
-    let pending = crate::installer::setup_pending();
-    let marked = std::fs::create_dir_all(synxclip::settings::root())
-        .and_then(|_| std::fs::write(&pending, b"setup"));
-    if let Err(e) = cfg
-        .save()
-        .and(marked)
-        .and_then(|_| crate::startup::set(setup.startup).map(|_| ()))
-    {
+    if let Err(e) = finish_setup(
+        &crate::installer::setup_pending(),
+        setup.startup,
+        || cfg.save(),
+        |enabled| crate::startup::set(enabled).map(|_| ()),
+    ) {
         m.message = format!("Could not finish setup. {e}");
         return;
     }
-    let _ = std::fs::remove_file(pending);
     if setup.ready.send(Some(cfg.clone())).is_err() {
         m.message = "Could not start replay. Please reopen synxclip.".into();
         return;
@@ -62,7 +73,6 @@ fn next(m: &mut Model) {
     m.reload();
     m.window_opened();
     m.update_preview();
-    m.load_catalog();
 }
 pub fn key(m: &mut Model, e: &KeyEvent, _: &mut Tx) -> bool {
     if e.key == Key::Escape {
@@ -311,6 +321,31 @@ mod tests {
         for _ in 0..3 {
             rt.frame(1. / 60.);
         }
+    }
+    #[test]
+    fn failed_setup_keeps_opt_out_until_success() {
+        let path = std::env::temp_dir().join(format!("synx-setup-{}.pending", std::process::id()));
+        assert!(
+            finish_setup(
+                &path,
+                false,
+                || Ok(()),
+                |_| Err(std::io::Error::other("denied"))
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"off");
+        finish_setup(
+            &path,
+            false,
+            || Ok(()),
+            |enabled| {
+                assert!(!enabled);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!path.exists());
     }
     #[test]
     fn wizard_keeps_choices_until_finish() {

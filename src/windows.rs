@@ -2,10 +2,82 @@ use crate::engine::Command;
 use std::os::windows::ffi::OsStrExt;
 use synxclip::settings::Shortcut;
 unsafe extern "C" {
+    fn clip_capture_info(build: *mut u32, template: *mut u32, instance: *mut u32);
     fn clip_cover(path: *const u16, rgba: *mut u8) -> bool;
     fn clip_microphone(out: *mut u16, n: usize);
     fn clip_recycle(path: *const u16) -> bool;
     fn clip_feedback(sound: bool, notify: bool);
+}
+pub fn capture_details(error: &str, mode: &str) -> (String, String) {
+    let (mut build, mut template, mut instance) = (0, u32::MAX, u32::MAX);
+    unsafe {
+        clip_capture_info(&mut build, &mut template, &mut instance);
+    }
+    capture_report(error, mode, build, template, instance)
+}
+fn capture_report(
+    error: &str,
+    mode: &str,
+    build: u32,
+    template: u32,
+    instance: u32,
+) -> (String, String) {
+    fn label(v: u32) -> &'static str {
+        match v {
+            4 => "disabled",
+            3 => "manual",
+            2 => "automatic",
+            _ => "unknown",
+        }
+    }
+    let summary = if error.contains("0x80070422") || error.contains("0x80070426") {
+        if template == 4 || instance == 4 {
+            "Windows CaptureService is disabled. Check its startup setting."
+        } else {
+            "A Windows service is unavailable. Check capture settings."
+        }
+    } else if error.contains("0x80070005") {
+        "Windows denied access. Check screen capture permissions."
+    } else if error.contains("0x800704C7") {
+        "Windows capture was cancelled."
+    } else if error.contains("checking Windows Graphics Capture support") {
+        "Windows Graphics Capture is unavailable."
+    } else if error.contains("encoder") || error.contains("H.264") {
+        "Hardware encoding failed. Check your graphics driver."
+    } else {
+        "Windows capture failed."
+    };
+    let code = error
+        .split_once("(0x")
+        .and_then(|(_, s)| s.get(..8))
+        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let summary = code.map_or_else(|| summary.to_owned(), |c| format!("{summary} (0x{c})"));
+    let details = format!(
+        "synxclip {} | Windows build {build} | {mode}\n{error}\nCaptureService template {} | user instance {}",
+        env!("CARGO_PKG_VERSION"),
+        label(template),
+        label(instance)
+    );
+    (summary, details)
+}
+#[test]
+fn diagnostic_requires_evidence_before_naming_disabled_service() {
+    let e = "Video error while creating primary monitor capture item (0x80070422)";
+    let (text, details) = capture_report(e, "desktop", 26100, 3, u32::MAX);
+    assert!(!text.contains("disabled") && details.contains(e) && details.contains("26100"));
+    assert!(
+        capture_report(e, "desktop", 26100, 3, 4)
+            .0
+            .contains("disabled")
+    );
+    for (error, hint) in [
+        ("0x80070005", "permissions"),
+        ("0x800704C7", "cancelled"),
+        ("checking Windows Graphics Capture support", "unavailable"),
+        ("H.264 encoder", "driver"),
+    ] {
+        assert!(capture_report(error, "game", 0, 3, 3).0.contains(hint));
+    }
 }
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
@@ -231,23 +303,33 @@ impl Listener {
             let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
             let _ = ready.send(GetCurrentThreadId());
             let mut single: Option<single_key::Binding> = None;
-            let heartbeat = SetTimer(null_mut(), BINDING_HEARTBEAT, 500, None);
+            let mut heartbeat = 0;
+            let mut target = 0;
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                if msg.message == WM_TIMER && msg.wParam == BINDING_HEARTBEAT {
-                    if let Some(binding) = single.as_ref() {
-                        binding.ensure_registration();
+                // A thread timer with no HWND gets a system-assigned ID.
+                let changed = msg.message == CAPTURE_TARGET && keys[0].passthrough();
+                if changed || (heartbeat != 0 && msg.message == WM_TIMER && msg.wParam == heartbeat)
+                {
+                    if changed {
+                        target = msg.wParam;
+                        single.take();
+                        if heartbeat != 0 {
+                            KillTimer(null_mut(), heartbeat);
+                            heartbeat = 0;
+                        }
+                        if target != 0 {
+                            heartbeat = SetTimer(null_mut(), BINDING_HEARTBEAT, 500, None);
+                        }
                     }
-                } else if msg.message == CAPTURE_TARGET && keys[0].passthrough() {
-                    single.take();
-                    if msg.wParam != 0 {
-                        single = single_key::Binding::new(keys[0].vk, msg.wParam);
+                    if target != 0 && single.is_none() {
+                        single = single_key::Binding::new(keys[0].vk, target);
                     }
-                    active[0] = if msg.wParam == 0 || single.is_some() {
-                        keys[0].label()
-                    } else {
-                        String::new()
-                    };
-                    let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
+                    let ok =
+                        target == 0 || single.as_mut().is_some_and(|b| b.ensure_registration());
+                    if changed || ok == active[0].is_empty() {
+                        active[0] = if ok { keys[0].label() } else { String::new() };
+                        let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
+                    }
                 } else if msg.message == WM_HOTKEY && msg.wParam == 1 && !keys[0].passthrough() {
                     let _ = tx.send(Command::Save);
                 } else if msg.message == WM_HOTKEY && msg.wParam == 2 {

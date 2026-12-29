@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -15,10 +15,31 @@ const SECOND: i64 = 10_000_000;
 const VIDEO_HZ: u32 = 90_000;
 const AUDIO_HZ: u32 = 48_000;
 const MOVIE_HZ: u32 = 1_000;
+const CHUNK: usize = 128;
+
+// Encoded bytes shared by the ring and its snapshots. `live` counts each
+// payload once, until the last owner drops it.
+struct Payload {
+    bytes: Box<[u8]>,
+    live: Arc<AtomicUsize>,
+}
+
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 struct Packet {
-    data: Arc<[u8]>,
+    data: Arc<Payload>,
     pts: i64,
     dur: i64,
     key: bool,
@@ -30,30 +51,94 @@ impl Packet {
     }
 }
 
+// Packets in timestamp order. Sealed chunks are immutable, so a clone copies
+// one reference per chunk and at most CHUNK descriptors from the open tail.
+#[derive(Clone, Default)]
+struct Chunks {
+    sealed: VecDeque<Arc<Vec<Packet>>>,
+    open: Vec<Packet>,
+}
+
+impl Chunks {
+    fn front(&self) -> &[Packet] {
+        match self.sealed.front() {
+            Some(chunk) => chunk.as_slice(),
+            None => &self.open,
+        }
+    }
+    fn first(&self) -> Option<&Packet> {
+        self.front().first()
+    }
+    fn last(&self) -> Option<&Packet> {
+        self.open
+            .last()
+            .or_else(|| self.sealed.back().and_then(|chunk| chunk.last()))
+    }
+    fn is_empty(&self) -> bool {
+        self.first().is_none()
+    }
+    fn clear(&mut self) {
+        self.sealed.clear();
+        self.open.clear();
+    }
+
+    // `boundary` starts a new chunk, so the previous one can be evicted alone.
+    fn push(&mut self, packet: Packet, boundary: bool) {
+        if !self.open.is_empty() && (boundary || self.open.len() >= CHUNK) {
+            self.sealed
+                .push_back(Arc::new(std::mem::take(&mut self.open)));
+        }
+        self.open.push(packet);
+    }
+
+    // Drops the oldest chunk and returns its payload size.
+    fn pop_front(&mut self) -> usize {
+        let size = self.front().iter().map(|p| p.data.len()).sum();
+        if self.sealed.pop_front().is_none() {
+            self.open.clear();
+        }
+        size
+    }
+
+    fn iter_from(&self, pts: i64) -> impl Iterator<Item = &Packet> {
+        let skip = self
+            .sealed
+            .partition_point(|chunk| chunk.last().is_some_and(|p| p.pts < pts));
+        self.sealed
+            .range(skip..)
+            .flat_map(|chunk| chunk.iter())
+            .chain(self.open.iter())
+            .skip_while(move |p| p.pts < pts)
+    }
+}
+
 pub struct Replay {
-    video: VecDeque<Packet>,
-    audio: VecDeque<Packet>,
+    video: Chunks,
+    audio: Chunks,
     size: (u16, u16),
     max_span: i64,
     limit: usize,
     used: usize,
+    live: Arc<AtomicUsize>,
 }
 
 pub struct Snapshot {
-    video: Vec<Packet>,
-    audio: Vec<Packet>,
+    video: Chunks,
+    // Can hold packets outside the video span. Read it through `sound`.
+    audio: Chunks,
     size: (u16, u16),
 }
 
 impl Replay {
     pub fn new(seconds: u32, byte_limit: usize) -> Self {
         Self {
-            video: VecDeque::new(),
-            audio: VecDeque::new(),
+            video: Chunks::default(),
+            audio: Chunks::default(),
             size: (0, 0),
             max_span: i64::from(seconds) * SECOND,
             limit: byte_limit,
             used: 0,
+            live: Arc::default(),
         }
     }
 
@@ -62,6 +147,11 @@ impl Replay {
     }
     pub fn bytes(&self) -> usize {
         self.used
+    }
+    /// Encoded bytes still in memory: the ring plus packets that only
+    /// unfinished snapshots keep alive. Shared packets count once.
+    pub fn retained_bytes(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
     }
 
     pub fn set_limits(&mut self, seconds: u32, limit: usize) {
@@ -73,7 +163,7 @@ impl Replay {
     }
 
     pub fn seconds(&self) -> f64 {
-        match (self.video.front(), self.video.back()) {
+        match (self.video.first(), self.video.last()) {
             (Some(start), Some(end)) => end.end().saturating_sub(start.pts) as f64 / SECOND as f64,
             _ => 0.0,
         }
@@ -83,6 +173,19 @@ impl Replay {
         self.video.clear();
         self.audio.clear();
         self.used = 0;
+    }
+
+    fn packet(&self, data: &[u8], pts: i64, dur: i64, key: bool) -> Packet {
+        self.live.fetch_add(data.len(), Ordering::Relaxed);
+        Packet {
+            data: Arc::new(Payload {
+                bytes: data.into(),
+                live: self.live.clone(),
+            }),
+            pts,
+            dur: dur.max(1),
+            key,
+        }
     }
 
     pub fn video(&mut self, data: &[u8], pts: i64, dur: i64, key: bool, width: u32, height: u32) {
@@ -99,30 +202,26 @@ impl Replay {
         if self.size != size
             || self
                 .video
-                .back()
+                .last()
                 .is_some_and(|p| pts < p.pts || pts.saturating_sub(p.end()) > 10 * SECOND)
         {
             self.reset();
             self.size = size;
         }
-        if (self.video.is_empty() && !key) || self.video.back().is_some_and(|p| pts == p.pts) {
+        if (self.video.is_empty() && !key) || self.video.last().is_some_and(|p| pts == p.pts) {
             return;
         }
         // An encoder restart can change the AVC configuration at the same
         // resolution. A single avc1 sample entry cannot describe both streams.
-        if key && let Some(first) = self.video.front() {
+        if key && let Some(first) = self.video.first() {
             let old = Avc::from_first(&first.data, size);
             let new = Avc::from_first(data, size);
             if !matches!((old, new), (Ok(a), Ok(b)) if a.sps == b.sps && a.pps == b.pps) {
                 self.reset();
             }
         }
-        self.video.push_back(Packet {
-            data: Arc::from(data),
-            pts,
-            dur: dur.max(1),
-            key,
-        });
+        let packet = self.packet(data, pts, dur, key);
+        self.video.push(packet, key);
         self.used += data.len();
         self.trim();
     }
@@ -130,59 +229,52 @@ impl Replay {
     pub fn audio(&mut self, data: &[u8], pts: i64, dur: i64) {
         if data.is_empty()
             || data.len() > self.limit
-            || self.video.front().is_none_or(|v| pts < v.pts)
+            || self.video.first().is_none_or(|v| pts < v.pts)
             // A stalled video feed must not accumulate unbounded future audio.
-            || self.video.back().is_none_or(|v| pts.saturating_sub(v.end()) > 2 * SECOND)
-            || self.audio.back().is_some_and(|p| pts <= p.pts)
+            || self.video.last().is_none_or(|v| pts.saturating_sub(v.end()) > 2 * SECOND)
+            || self.audio.last().is_some_and(|p| pts <= p.pts)
         {
             return;
         }
-        self.audio.push_back(Packet {
-            data: Arc::from(data),
-            pts,
-            dur: dur.max(1),
-            key: true,
-        });
+        let packet = self.packet(data, pts, dur, true);
+        self.audio.push(packet, false);
         self.used += data.len();
         self.trim();
     }
 
     // Only whole GOPs can be discarded. If even one GOP exceeds the cap,
     // wait for another independently decodable frame instead of saving garbage.
+    // Every keyframe starts a chunk, so evicting whole chunks is exact.
     fn trim(&mut self) {
-        let newest = self.video.back().unwrap().end();
+        let newest = self.video.last().unwrap().end();
         let cutoff = newest.saturating_sub(self.max_span);
         while self
             .video
-            .front()
+            .first()
             .is_some_and(|p| p.pts < cutoff || !p.key || self.used > self.limit)
         {
-            self.used -= self.video.pop_front().unwrap().data.len();
-            let Some(first) = self.video.front() else {
+            self.used -= self.video.pop_front();
+            let Some(start) = self.video.first().map(|p| p.pts) else {
                 self.reset();
                 return;
             };
-            while self.audio.front().is_some_and(|p| p.pts < first.pts) {
-                self.used -= self.audio.pop_front().unwrap().data.len();
+            // Audio chunks do not align with GOPs. A chunk that straddles the
+            // new start stays, and stays counted, until all of it is too old.
+            while self.audio.front().last().is_some_and(|p| p.pts < start) {
+                self.used -= self.audio.pop_front();
             }
         }
     }
 
-    // Called under the recorder lock. Copy descriptors, never encoded payloads.
+    // Called under the recorder lock. Copies chunk references and two short
+    // tails. The save worker walks the packets later, without the lock.
     pub fn snapshot(&self) -> Result<Snapshot, String> {
-        let end = self
-            .video
-            .back()
-            .ok_or("Waiting for a video keyframe")?
-            .end();
+        if self.video.is_empty() {
+            return Err("Waiting for a video keyframe".into());
+        }
         Ok(Snapshot {
-            video: self.video.iter().cloned().collect(),
-            audio: self
-                .audio
-                .iter()
-                .take_while(|p| p.pts < end)
-                .cloned()
-                .collect(),
+            video: self.video.clone(),
+            audio: self.audio.clone(),
             size: self.size,
         })
     }
@@ -190,22 +282,15 @@ impl Replay {
     // The AAC transform trails the video encoder. A save retains its original
     // video boundary and can append only the late packets from this session.
     pub fn finish_audio(&self, saved: &mut Snapshot) {
-        let Some(video) = saved.video.last() else {
-            return;
-        };
-        let first = saved.video[0].pts;
+        let end = saved.video_end();
         let after = saved
             .audio
             .last()
-            .map_or(first, |a| a.pts.saturating_add(1));
-        let index = self.audio.partition_point(|a| a.pts < after);
-        saved.audio.extend(
-            self.audio
-                .iter()
-                .skip(index)
-                .take_while(|a| a.pts < video.end())
-                .cloned(),
-        );
+            .map_or(i64::MIN, |a| a.pts.saturating_add(1))
+            .max(saved.video_start());
+        for packet in self.audio.iter_from(after).take_while(|a| a.pts < end) {
+            saved.audio.push(packet.clone(), false);
+        }
     }
 }
 
@@ -304,20 +389,23 @@ fn ticks(time: i64, hz: u32) -> Io<u32> {
 }
 
 impl Track {
-    fn new(packets: &[Packet], hz: u32, origin: i64) -> Io<Self> {
+    fn new<'a>(packets: impl Iterator<Item = &'a Packet>, hz: u32, origin: i64) -> Io<Self> {
+        let mut packets = packets.peekable();
         let mut t = Self {
             hz,
             ..Self::default()
         };
-        let Some(first) = packets.first() else {
+        let Some(first) = packets.peek().copied() else {
             return Ok(t);
         };
         t.delay = ticks(first.pts.saturating_sub(origin), MOVIE_HZ)?;
-        for (i, p) in packets.iter().enumerate() {
+        let mut number = 0;
+        while let Some(p) = packets.next() {
+            number += 1;
             if hz == VIDEO_HZ && p.key {
-                t.sync.push(i as u32 + 1);
+                t.sync.push(number);
             }
-            let end = packets.get(i + 1).map_or_else(|| p.end(), |n| n.pts);
+            let end = packets.peek().map_or_else(|| p.end(), |n| n.pts);
             // Convert absolute timestamps before subtracting. A rounded 60 Hz
             // or AAC sample duration must not accumulate drift over the replay.
             let stop = ticks(end.saturating_sub(first.pts), hz)?;
@@ -532,12 +620,28 @@ impl Snapshot {
     pub fn video_end(&self) -> i64 {
         self.video.last().map_or(0, Packet::end)
     }
+    fn video_start(&self) -> i64 {
+        self.video.first().map_or(0, |p| p.pts)
+    }
+    fn frames(&self) -> impl Iterator<Item = &Packet> {
+        self.video.iter_from(i64::MIN)
+    }
+    fn sound(&self) -> impl Iterator<Item = &Packet> {
+        let end = self.video_end();
+        self.audio
+            .iter_from(self.video_start())
+            .take_while(move |p| p.pts < end)
+    }
+    #[cfg(test)]
+    pub(crate) fn audio_packets(&self) -> usize {
+        self.sound().count()
+    }
     fn mux(&self, file: File) -> Io<()> {
         use std::io::{Seek, SeekFrom};
-        let first = &self.video[0];
+        let first = self.video.first().ok_or_else(|| invalid("Empty replay"))?;
         let avc = Avc::from_first(&first.data, self.size)?;
-        let mut v = Track::new(&self.video, VIDEO_HZ, first.pts)?;
-        let mut a = Track::new(&self.audio, AUDIO_HZ, first.pts)?;
+        let mut v = Track::new(self.frames(), VIDEO_HZ, first.pts)?;
+        let mut a = Track::new(self.sound(), AUDIO_HZ, first.pts)?;
         let mut out = BufWriter::with_capacity(256 * 1024, file);
         let mut header = Boxes::default();
         header.atom(b"ftyp", |b| {
@@ -551,8 +655,8 @@ impl Snapshot {
         out.write_all(b"mdat")?;
         out.write_all(&[0; 8])?;
         let mut pos = mdat + 16;
-        let mut frames = self.video.iter().peekable();
-        let mut samples = self.audio.iter().peekable();
+        let mut frames = self.frames().peekable();
+        let mut samples = self.sound().peekable();
         while frames.peek().is_some() || samples.peek().is_some() {
             if frames
                 .peek()
@@ -666,14 +770,23 @@ mod tests {
         r.audio(&[1, 2], SECOND, 100);
         push(&mut r, 2, false);
         let s = r.snapshot().unwrap();
-        assert!(Arc::ptr_eq(&s.video[0].data, &r.video[0].data));
+        assert!(Arc::ptr_eq(
+            &s.video.first().unwrap().data,
+            &r.video.first().unwrap().data
+        ));
         push(&mut r, 3, true);
         push(&mut r, 4, false);
         assert_eq!(r.seconds(), 2.0);
         assert!(r.audio.is_empty());
-        assert_eq!(s.audio.len(), 1);
+        assert_eq!(s.audio_packets(), 1);
         assert_eq!(r.bytes(), KEY.len() + DELTA.len());
-        assert_eq!(r.video.front().unwrap().pts, 3 * SECOND);
+        assert_eq!(r.video.first().unwrap().pts, 3 * SECOND);
+        // The evicted GOP and its audio stay counted until the save ends.
+        assert_eq!(r.retained_bytes(), 2 * r.bytes() + 2);
+        drop(s);
+        assert_eq!(r.retained_bytes(), r.bytes());
+        r.reset();
+        assert_eq!(r.retained_bytes(), 0);
     }
 
     #[test]
@@ -687,9 +800,83 @@ mod tests {
         r.audio(&[3], SECOND, SECOND / 2);
         r.finish_audio(&mut saved);
         r.finish_audio(&mut saved);
-        assert_eq!(saved.video.len(), 1);
-        assert_eq!(saved.audio.len(), 2);
-        assert_eq!(&*saved.audio[1].data, &[2]);
+        assert_eq!(saved.frames().count(), 1);
+        let audio: Vec<&[u8]> = saved.sound().map(|p| &p.data[..]).collect();
+        assert_eq!(audio, [&[1u8][..], &[2u8][..]]);
+    }
+
+    #[test]
+    fn long_high_rate_snapshot_copies_chunk_references() {
+        let mut r = Replay::new(300, 1 << 20);
+        let stamp = |i: i64| i * SECOND / 240;
+        for i in 0..75_000 {
+            let key = i % 480 == 0;
+            r.video(
+                if key { KEY } else { DELTA },
+                stamp(i),
+                stamp(i + 1) - stamp(i),
+                key,
+                1920,
+                1080,
+            );
+        }
+        let saved = r.snapshot().unwrap();
+        // 149 whole GOPs of four chunks, then a quarter of the next GOP.
+        assert_eq!(saved.video.sealed.len(), 149 * 4);
+        assert_eq!(saved.video.open.len(), 120);
+        assert!(
+            saved
+                .video
+                .sealed
+                .iter()
+                .zip(&r.video.sealed)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert_eq!(r.retained_bytes(), r.bytes());
+        // Later capture must not change what was saved.
+        for i in 75_000..75_300 {
+            r.video(DELTA, stamp(i), 1, false, 1920, 1080);
+        }
+        assert!(saved.frames().map(|p| p.pts).eq((3_360..75_000).map(stamp)));
+        let track = Track::new(saved.frames(), VIDEO_HZ, stamp(3_360)).unwrap();
+        assert_eq!(track.runs, [(71_640, VIDEO_HZ / 240)]);
+        assert_eq!(track.sync.len(), 150);
+        assert_eq!(track.sync[1], 481);
+    }
+
+    #[test]
+    fn audio_chunks_are_cut_to_the_saved_video_span() {
+        let mut r = Replay::new(4, 1 << 20);
+        let step = SECOND / 50;
+        push(&mut r, 0, true);
+        for second in 0..10 {
+            push(&mut r, second + 1, true);
+            for i in second * 50..(second + 1) * 50 {
+                r.audio(&[1], i * step, step);
+            }
+        }
+        // Video covers 7 s to 11 s. Audio has reached 10 s so far.
+        let mut saved = r.snapshot().unwrap();
+        assert!(r.audio.first().unwrap().pts < 7 * SECOND);
+        assert_eq!(saved.sound().next().unwrap().pts, 7 * SECOND);
+        assert_eq!(saved.audio_packets(), 150);
+        push(&mut r, 11, true);
+        for i in 500..600 {
+            r.audio(&[1], i * step, step);
+        }
+        r.finish_audio(&mut saved);
+        r.finish_audio(&mut saved);
+        assert!(
+            saved
+                .sound()
+                .map(|p| p.pts)
+                .eq((350..550).map(|i| i * step))
+        );
+        let track = Track::new(saved.sound(), AUDIO_HZ, saved.video_start()).unwrap();
+        assert_eq!(track.delay, 0);
+        assert_eq!(track.duration, 4 * AUDIO_HZ);
+        drop(saved);
+        assert_eq!(r.retained_bytes(), r.bytes());
     }
 
     #[test]
@@ -713,7 +900,7 @@ mod tests {
         assert_eq!(r.seconds(), 1.);
         r.audio(&[7], 10 * SECOND, 213333);
         assert_eq!(r.bytes(), changed.len());
-        assert_eq!(r.snapshot().unwrap().video.len(), 1);
+        assert_eq!(r.snapshot().unwrap().frames().count(), 1);
     }
 
     #[test]
@@ -748,8 +935,8 @@ mod tests {
             );
         }
         let saved = r.snapshot().unwrap();
-        assert_eq!(saved.video[0].pts, stamp(121));
-        let track = Track::new(&saved.video, VIDEO_HZ, saved.video[0].pts).unwrap();
+        assert_eq!(saved.video_start(), stamp(121));
+        let track = Track::new(saved.frames(), VIDEO_HZ, stamp(121)).unwrap();
         assert_eq!(track.runs, [(1800, VIDEO_HZ / 60)]);
         assert_eq!(track.duration, 30 * VIDEO_HZ);
     }
@@ -761,8 +948,8 @@ mod tests {
         push(&mut r, 3, false);
         r.audio(&[7], SECOND / 4, 213333);
         let s = r.snapshot().unwrap();
-        let v = Track::new(&s.video, VIDEO_HZ, 0).unwrap();
-        let a = Track::new(&s.audio, AUDIO_HZ, 0).unwrap();
+        let v = Track::new(s.frames(), VIDEO_HZ, 0).unwrap();
+        let a = Track::new(s.sound(), AUDIO_HZ, 0).unwrap();
         assert_eq!(v.runs, [(1, 270000), (1, 90000)]);
         assert_eq!(a.delay, 250);
         assert_eq!(a.duration, 1024);
