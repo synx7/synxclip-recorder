@@ -89,6 +89,11 @@ impl Model {
         self.page = 2;
         self.resume_settings(tx);
     }
+    pub fn cancel_edit(&mut self) {
+        self.prefs.edit = None;
+        self.number.clear();
+        self.before_drag = None;
+    }
     pub fn toast(&mut self, text: String) {
         self.toast = Some((text, std::time::Instant::now()));
     }
@@ -215,8 +220,12 @@ impl Model {
         }
         match self.draft.save() {
             Ok(()) => {
+                let gains_changed = self.applied.gains != self.draft.gains;
                 self.commit(self.draft.clone());
                 self.message.clear();
+                if gains_changed {
+                    let _ = self.tx.send(Command::Gains(self.applied.gains));
+                }
                 if self.busy() {
                     let _ = self.tx.send(Command::Apply(self.applied.clone()));
                 }

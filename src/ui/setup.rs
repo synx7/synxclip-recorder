@@ -33,14 +33,21 @@ fn next(m: &mut Model) {
         cfg.auto = false;
         cfg.on_launch = false;
     }
-    // Save first, so closing the wizard early never arms replay or opts in to sign-in.
+    // Keep a marker until every setup side effect succeeds. A failed startup
+    // registration must reopen the wizard instead of looking configured merely
+    // because settings.json was written.
+    let pending = crate::installer::setup_pending();
+    let marked = std::fs::create_dir_all(synxclip::settings::root())
+        .and_then(|_| std::fs::write(&pending, b"setup"));
     if let Err(e) = cfg
         .save()
+        .and(marked)
         .and_then(|_| crate::startup::set(setup.startup).map(|_| ()))
     {
         m.message = format!("Could not finish setup. {e}");
         return;
     }
+    let _ = std::fs::remove_file(pending);
     if setup.ready.send(Some(cfg.clone())).is_err() {
         m.message = "Could not start replay. Please reopen synxclip.".into();
         return;

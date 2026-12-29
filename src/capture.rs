@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn clip_audio(
         source: i32,
         gains: extern "C" fn(*mut c_void) -> u64,
+        source_now: extern "C" fn(*mut c_void) -> i32,
         ctx: *mut c_void,
         stop: Stop,
         packet: extern "C" fn(*mut c_void, *const u8, usize, i64, i64),
@@ -45,6 +46,8 @@ struct Context {
     audio_warning: Mutex<String>,
     frames: AtomicU64,
     audio: AtomicU64,
+    audio_end: AtomicI64,
+    audio_source: AtomicI32,
     gains: AtomicU64,
     preview_fps: AtomicU8,
     preview_busy: OnceLock<Arc<AtomicBool>>,
@@ -156,6 +159,17 @@ extern "C" fn audio(ctx: *mut c_void, data: *const u8, len: usize, pts: i64, dur
         .lock()
         .unwrap()
         .audio(unsafe { std::slice::from_raw_parts(data, len) }, pts, dur);
+    let end = pts.saturating_add(dur);
+    let mut previous = c.audio_end.load(Ordering::Relaxed);
+    while end > previous {
+        match c
+            .audio_end
+            .compare_exchange_weak(previous, end, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(current) => previous = current,
+        }
+    }
     c.audio.fetch_add(1, Ordering::Relaxed);
 }
 // Both gains are read together once per AAC block. Unity is exactly 65536.
@@ -174,15 +188,20 @@ extern "C" fn gains(ctx: *mut c_void) -> u64 {
         .gains
         .load(Ordering::Relaxed)
 }
+extern "C" fn audio_source(ctx: *mut c_void) -> i32 {
+    unsafe { &*ctx.cast::<Context>() }
+        .audio_source
+        .load(Ordering::Acquire)
+}
 fn game_borderless(hwnd: usize, s: &Settings) -> bool {
-    s.hide_game_border && !s.desktop && hwnd != 0 && hwnd != usize::MAX
+    // Game capture should never surprise the player with Windows' yellow
+    // indicator. Full-desktop capture keeps its own system indicator.
+    !s.desktop && hwnd != 0 && hwnd != usize::MAX
 }
 
 #[test]
-fn hiding_capture_border_requires_an_opted_in_game() {
+fn game_capture_always_requests_borderless_but_desktop_does_not() {
     let mut cfg = Settings::default();
-    assert!(!game_borderless(42, &cfg));
-    cfg.hide_game_border = true;
     assert!(game_borderless(42, &cfg));
     assert!(!game_borderless(usize::MAX, &cfg));
     assert!(!game_borderless(0, &cfg));
@@ -213,6 +232,8 @@ impl Session {
         )
     }
     fn spawn(hwnd: usize, s: &Settings, preview_only: bool) -> Self {
+        let (fps, kbps, speed, source) =
+            (s.fps, s.kbps, s.speed, if hwnd == 0 { -1 } else { s.audio });
         let ctx = Arc::new(Context {
             stop: AtomicBool::new(false),
             replay: Mutex::new(Replay::new(s.seconds, s.cap())),
@@ -220,6 +241,8 @@ impl Session {
             audio_warning: Mutex::new(String::new()),
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
+            audio_end: AtomicI64::new(0),
+            audio_source: AtomicI32::new(source),
             gains: AtomicU64::new(levels(s.gains)),
             preview_fps: AtomicU8::new(0),
             preview_busy: OnceLock::new(),
@@ -228,8 +251,6 @@ impl Session {
         });
         let mut threads = Vec::new();
         let c = ctx.clone();
-        let (fps, kbps, speed, source) =
-            (s.fps, s.kbps, s.speed, if hwnd == 0 { -1 } else { s.audio });
         let height = s.height as i32;
         let borderless = game_borderless(hwnd, s);
         // A sentinel is never sufficient on its own to authorize screen recording.
@@ -257,19 +278,34 @@ impl Session {
             c.stop.store(true, Ordering::Release);
             code
         }));
-        if source != 0 {
+        if !preview_only {
             let c = ctx.clone();
             threads.push(thread::spawn(move || {
-                run_audio(&c.stop, || unsafe {
-                    clip_audio(
-                        source,
-                        gains,
-                        Arc::as_ptr(&c).cast_mut().cast(),
-                        stopping,
-                        audio,
-                        audio_status,
-                    )
-                })
+                while !c.stop.load(Ordering::Acquire) {
+                    let mut selected = c.audio_source.load(Ordering::Acquire);
+                    if selected == 0 {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    run_audio(&c.stop, || {
+                        selected = c.audio_source.load(Ordering::Acquire);
+                        if selected == 0 {
+                            return 0;
+                        }
+                        unsafe {
+                            clip_audio(
+                                selected,
+                                gains,
+                                audio_source,
+                                Arc::as_ptr(&c).cast_mut().cast(),
+                                stopping,
+                                audio,
+                                audio_status,
+                            )
+                        }
+                    });
+                }
+                0
             }));
         }
         Self { ctx, hwnd, threads }
@@ -323,19 +359,35 @@ impl Session {
         let audio = self.threads.len() > 1;
         Ok(move || {
             if audio {
-                thread::sleep(Duration::from_millis(200));
+                // AAC trails video by a few blocks. Wait only until this
+                // snapshot's boundary is covered, with a bounded fallback for
+                // a missing or disconnected device.
+                let end = saved.video_end();
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while ctx.audio_end.load(Ordering::Acquire) < end && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 ctx.replay.lock().unwrap().finish_audio(&mut saved);
             }
             saved
         })
     }
     pub fn resize(&self, cfg: &Settings) {
-        self.ctx.gains.store(levels(cfg.gains), Ordering::Relaxed);
+        self.set_gains(cfg);
         self.ctx
             .replay
             .lock()
             .unwrap()
             .set_limits(cfg.seconds, cfg.cap());
+    }
+    pub fn set_gains(&self, cfg: &Settings) {
+        self.set_gains_values(cfg.gains);
+    }
+    pub fn set_gains_values(&self, gains: [i32; 2]) {
+        self.ctx.gains.store(levels(gains), Ordering::Relaxed);
+    }
+    pub fn set_audio(&self, cfg: &Settings) {
+        self.ctx.audio_source.store(cfg.audio, Ordering::Release);
     }
     pub fn stop(&mut self) -> bool {
         self.ctx.stop.store(true, Ordering::Release);

@@ -718,15 +718,9 @@ fn game_settings(s: &Model) -> El {
             )
             .absolute(500., 39.),
         )
-        .child(
-            option("Hide game capture border", s.draft.hide_game_border, |s| {
-                s.draft.hide_game_border = !s.draft.hide_game_border;
-                s.changed();
-            })
-            .absolute(0., 93.),
-        )
+        .child(option("Hide game capture border", true, |_| {}).absolute(0., 93.))
         .child(label(
-            "Applies to the next game capture if Windows allows it.",
+            "Windows may keep its indicator when permission is denied.",
             315.,
             108.,
         ))

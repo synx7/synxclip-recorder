@@ -38,6 +38,9 @@ pub enum Command {
     Demand(Demand),
     FrameReady,
     Apply(Settings),
+    /// Runtime-safe settings that must take effect even while a restart-only
+    /// video change is pending.
+    Gains([i32; 2]),
     #[cfg(test)]
     TestHotkey,
     #[cfg(test)]
@@ -103,6 +106,26 @@ impl ReplayIndicator {
 fn publish(ui: &AppHandle<Model>, state: &Status) {
     let v = state.clone();
     ui.update(move |m, _| m.receive(v));
+}
+fn log_engine_error(message: &str) {
+    let path = settings::root().join("logs");
+    let file = path.join("errors.log");
+    let _ = std::fs::create_dir_all(&path);
+    if file.metadata().is_ok_and(|v| v.len() > 262144) {
+        let _ = std::fs::rename(&file, path.join("previous.log"));
+    }
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        use std::io::Write;
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(log, "{seconds} {message}");
+    }
 }
 pub fn run(
     ui: AppHandle<Model>,
@@ -262,6 +285,39 @@ fn run_in(
                     armed = Some(cfg);
                 }
             }
+            Some(Command::Apply(cfg)) => {
+                // Keep the live capture parameters stable, but apply policy and
+                // other runtime-safe values immediately. This prevents a game
+                // exclusion, microphone mute, folder or recycle edit from being
+                // stranded behind a pending FPS/encoder restart.
+                if let Some(current) = armed.as_mut() {
+                    current.game = cfg.game.clone();
+                    current.other_games = cfg.other_games.clone();
+                    current.disabled_games = cfg.disabled_games.clone();
+                    current.auto = cfg.auto;
+                    current.manual_start = cfg.manual_start;
+                    current.on_launch = cfg.on_launch;
+                    current.folder = cfg.folder.clone();
+                    current.recycle = cfg.recycle;
+                    current.sound = cfg.sound;
+                    current.notify = cfg.notify;
+                    current.gains = cfg.gains;
+                    current.audio = cfg.audio;
+                    if let Some(s) = &session {
+                        s.set_gains(&cfg);
+                        s.set_audio(&cfg);
+                    }
+                    discover = false;
+                }
+            }
+            Some(Command::Gains(gains)) => {
+                if let Some(s) = &session {
+                    s.set_gains_values(gains);
+                }
+                if let Some(cfg) = armed.as_mut() {
+                    cfg.gains = gains;
+                }
+            }
             Some(Command::Bind(keys)) => {
                 drop(events.take());
                 events = Some(windows::Listener::spawn(tx.clone(), keys));
@@ -328,6 +384,11 @@ fn run_in(
                                 let result = std::fs::create_dir_all(&path)
                                     .map_err(|e| e.to_string())
                                     .and_then(|_| snapshot.write_mp4(&path.join(&name)));
+                                if let Err(error) = &result {
+                                    let message = format!("Save failed: {error}");
+                                    eprintln!("{message}");
+                                    log_engine_error(&message);
+                                }
                                 if result.is_ok()
                                     && let Some((sound, notify)) = feedback
                                 {
@@ -383,17 +444,25 @@ fn run_in(
             _ => {}
         }
         if let (Some(s), Some(cfg)) = (&mut session, &armed) {
+            let still_allowed = cfg
+                .enabled_games()
+                .any(|game| windows::same_path(game, &state.target));
             let target_alive = (cfg!(test) && s.hwnd == 0)
                 || cfg.desktop
-                || windows::still_target(s.hwnd, &state.target);
+                || (still_allowed && windows::still_target(s.hwnd, &state.target));
             if s.finished() || !target_alive {
                 if target_alive && !cfg.desktop {
                     declined = Some(s.hwnd);
                 }
                 let success = s.stop();
                 state.note = if success { String::new() } else { s.note() };
-                // Honor a capture stop from Windows even if auto-start is enabled.
-                if !success || !cfg.auto || target_alive {
+                // A failed startup is retryable while the same eligible game is
+                // still present. Explicit Stop and a clean completed session
+                // remain final, so auto capture does not get disarmed by one
+                // transient Windows or encoder error.
+                if (!success && !(cfg.auto && target_alive))
+                    || (success && (!cfg.auto || target_alive))
+                {
                     armed = None;
                 }
                 session = None;
@@ -493,32 +562,13 @@ fn run_in(
         if (state.note != previous.note && !state.active && !state.note.is_empty())
             || (state.result != previous.result && state.result.starts_with("Save failed"))
         {
-            let path = settings::root().join("logs");
-            let file = path.join("errors.log");
-            let _ = std::fs::create_dir_all(&path);
-            if file.metadata().is_ok_and(|v| v.len() > 262144) {
-                let _ = std::fs::rename(&file, path.join("previous.log"));
-            }
-            if let Ok(mut log) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(file)
-            {
-                use std::io::Write;
-                let seconds = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let _ = writeln!(
-                    log,
-                    "{seconds} {}",
-                    if state.result.starts_with("Save failed") || state.note.is_empty() {
-                        &state.result
-                    } else {
-                        &state.note
-                    }
-                );
-            }
+            log_engine_error(
+                if state.result.starts_with("Save failed") || state.note.is_empty() {
+                    &state.result
+                } else {
+                    &state.note
+                },
+            );
         }
         if previous != state {
             publish(&ui, &state);

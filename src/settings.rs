@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::PathBuf;
 use std::{env, fs, io};
 
@@ -138,7 +139,7 @@ pub struct Settings {
     pub manual_start: bool,
     #[serde(default)]
     pub hide_idle_preview: bool,
-    #[serde(default)]
+    #[serde(default = "default_hide_game_border")]
     pub hide_game_border: bool,
     #[serde(default)]
     pub gains: [i32; 2],
@@ -161,6 +162,10 @@ pub struct Settings {
     pub alternate_save_key: Option<Shortcut>,
 }
 
+fn default_hide_game_border() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -179,7 +184,7 @@ impl Default for Settings {
             auto: false,
             manual_start: false,
             hide_idle_preview: false,
-            hide_game_border: false,
+            hide_game_border: true,
             gains: [0; 2],
             folder: None,
             close: Close::Tray,
@@ -258,6 +263,12 @@ impl Settings {
             {
                 return s;
             }
+            if let Ok(backup) = fs::read(profile.with_file_name("settings.json.bak"))
+                && let Ok(s) = serde_json::from_slice::<Self>(&backup)
+                && s.valid()
+            {
+                return s;
+            }
             return Self {
                 manual_start: true,
                 ..Self::default()
@@ -284,6 +295,10 @@ impl Settings {
             && let Some(path) = game["exe_path"].as_str()
         {
             s.game = PathBuf::from(path);
+            // An imported Clip target is only a suggestion. Keep recording off
+            // until the user explicitly enables automatic capture or confirms a
+            // locally discovered install.
+            s.manual_start = true;
         }
         s
     }
@@ -312,9 +327,30 @@ impl Settings {
             return Err(io::Error::other("Select a game first"));
         }
         fs::create_dir_all(root())?;
-        let tmp = root().join(format!("settings-{}.tmp", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(tmp, root().join("settings.json"))
+        let destination = root().join("settings.json");
+        let backup = root().join("settings.json.bak");
+        let tmp = root().join(format!(
+            "settings-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let result = (|| {
+            let bytes = serde_json::to_vec_pretty(self)?;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            if destination.is_file() {
+                let _ = fs::copy(&destination, &backup);
+            }
+            fs::rename(&tmp, &destination)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
     pub fn cap(&self) -> usize {
         // Allow peak VBR bursts and an extra keyframe interval, with a hard ceiling.
@@ -539,6 +575,10 @@ mod tests {
         let old = r#"{"height":0,"desktop":false,"game":"","seconds":30,"fps":60,"kbps":12000,"speed":33,"audio":1,"startup_tray":false,"auto":false}"#;
         let s: Settings = serde_json::from_str(old).unwrap();
         assert!(s.valid());
+        assert!(
+            s.hide_game_border,
+            "profiles without the field should get the safe borderless default"
+        );
         assert_eq!(
             s,
             Settings {
@@ -547,6 +587,15 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn border_setting_preserves_an_explicit_opt_out() {
+        let mut s = Settings::default();
+        assert!(s.hide_game_border);
+        s.hide_game_border = false;
+        let loaded: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(!loaded.hide_game_border);
     }
     #[test]
     fn extended_settings_roundtrip() {

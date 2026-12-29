@@ -529,6 +529,9 @@ impl Boxes {
 }
 
 impl Snapshot {
+    pub fn video_end(&self) -> i64 {
+        self.video.last().map_or(0, Packet::end)
+    }
     fn mux(&self, file: File) -> Io<()> {
         use std::io::{Seek, SeekFrom};
         let first = &self.video[0];

@@ -103,6 +103,7 @@ struct Search<'a> {
 unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
     unsafe {
         if IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
             && GetWindowTextLengthW(hwnd) > 0
             && GetWindow(hwnd, GW_OWNER).is_null()
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
@@ -148,7 +149,12 @@ pub fn minimized(hwnd: usize) -> bool {
     hwnd != 0 && hwnd != usize::MAX && unsafe { IsIconic(hwnd as HWND) != 0 }
 }
 pub fn still_target(hwnd: usize, game: &Path) -> bool {
-    executable(hwnd as HWND).is_some_and(|p| same_path(&p, game))
+    if unsafe { IsWindow(hwnd as HWND) == 0 } {
+        return false;
+    }
+    // A transient PROCESS_QUERY_LIMITED_INFORMATION failure should not throw
+    // away a perfectly good replay. The next check still validates the path.
+    executable(hwnd as HWND).is_none_or(|p| same_path(&p, game))
 }
 
 thread_local! {static TX: std::cell::OnceCell<mpsc::Sender<Command>>=const{std::cell::OnceCell::new()};}
@@ -169,6 +175,7 @@ unsafe extern "system" fn foreground(
 }
 mod single_key;
 const CAPTURE_TARGET: u32 = WM_APP + 1;
+const BINDING_HEARTBEAT: usize = 1;
 pub struct Listener(u32, Option<thread::JoinHandle<()>>, Option<usize>);
 impl Listener {
     pub fn capture_target(&mut self, hwnd: usize) {
@@ -223,9 +230,14 @@ impl Listener {
             }
             let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
             let _ = ready.send(GetCurrentThreadId());
-            let mut single = None;
+            let mut single: Option<single_key::Binding> = None;
+            let heartbeat = SetTimer(null_mut(), BINDING_HEARTBEAT, 500, None);
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                if msg.message == CAPTURE_TARGET && keys[0].passthrough() {
+                if msg.message == WM_TIMER && msg.wParam == BINDING_HEARTBEAT {
+                    if let Some(binding) = single.as_ref() {
+                        binding.ensure_registration();
+                    }
+                } else if msg.message == CAPTURE_TARGET && keys[0].passthrough() {
                     single.take();
                     if msg.wParam != 0 {
                         single = single_key::Binding::new(keys[0].vk, msg.wParam);
@@ -247,6 +259,9 @@ impl Listener {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+            if heartbeat != 0 {
+                KillTimer(null_mut(), heartbeat);
             }
             for id in 1..=2 {
                 UnregisterHotKey(null_mut(), id);

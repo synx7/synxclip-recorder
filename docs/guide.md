@@ -25,7 +25,7 @@ synxclip is an independent Rust and C++ implementation of the Clip 1.0.1 replay 
 
 ## Game capture border
 
-Under **Settings > Games**, turn on **Hide game capture border** to request a borderless game preview and replay at the next capture session. This setting defaults to off. Windows may ask for permission. If the request is unsupported or denied, recording continues with the normal border. Another application capturing the same window can still require the border. The red replay tray badge and full desktop capture indicator are unchanged.
+Game capture always requests Windows borderless-capture consent and applies it before the first frame. Windows may keep its indicator when the capability is unavailable or denied, or when another application is also capturing the same window. The red replay tray badge and full desktop capture indicator are unchanged.
 
 ## First use
 

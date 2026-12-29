@@ -221,13 +221,19 @@ pub fn handled() -> bool {
     })
 }
 pub fn first_run() -> bool {
-    !startup::configured()
-        && [
-            root().join("settings.json"),
-            root().parent().unwrap().join("ClipRune/settings.json"),
-        ]
-        .iter()
-        .all(|p| matches!(p.try_exists(), Ok(false)))
+    let pending = root().join("setup.pending");
+    pending.is_file()
+        || (!startup::configured()
+            && [
+                root().join("settings.json"),
+                root().parent().unwrap().join("ClipRune/settings.json"),
+            ]
+            .iter()
+            .all(|p| matches!(p.try_exists(), Ok(false))))
+}
+
+pub fn setup_pending() -> PathBuf {
+    root().join("setup.pending")
 }
 
 #[cfg(test)]

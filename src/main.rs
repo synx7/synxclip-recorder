@@ -168,6 +168,9 @@ fn main() {
             }
         })
         .on_close(|s, _| {
+            // Closing to the tray must not leave a shortcut or number editor
+            // suppressing the global Alt+F9 toggle.
+            s.cancel_edit();
             let _ = s.tx.send(Command::Preview(None));
             s.clear_catalog();
             s.set_preview_demand(Default::default());
@@ -175,7 +178,8 @@ fn main() {
             s.clear_previews();
         })
         .keep_running()
-        .release_gpu_when_closed();
+        .release_gpu_when_closed()
+        .release_gpu_when_minimized(Duration::from_secs(30));
     let refresh = app.handle();
     app = app.on_window(move |_| {
         let callback = refresh.clone();
@@ -270,6 +274,10 @@ fn main() {
             })
         })
     };
+    // Rune's default fast exit terminates the process before the recorder
+    // worker, library and updater can flush. Ask it to return from run() so
+    // the explicit shutdown sequence below always executes.
+    rune::orderly_exit();
     app.run();
     let _ = ready.send(None);
     library::shutdown();

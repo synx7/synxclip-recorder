@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -69,9 +70,29 @@ struct Input {
     std::array<Stereo, capacity> samples{};
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
+    std::wstring endpoint;
+    bool microphone = false;
+    int64_t next_device_check = 0;
     int64_t next = -1;
 
-    void open(bool microphone) {
+    static std::wstring default_id(bool microphone) {
+        ComPtr<IMMDeviceEnumerator> devices;
+        check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                               IID_PPV_ARGS(&devices)));
+        ComPtr<IMMDevice> device;
+        check(devices->GetDefaultAudioEndpoint(microphone ? eCapture : eRender,
+                                               eConsole, &device));
+        LPWSTR raw = nullptr;
+        check(device->GetId(&raw));
+        std::wstring id(raw ? raw : L"");
+        CoTaskMemFree(raw);
+        return id;
+    }
+
+    void open(bool is_microphone) {
+        microphone = is_microphone;
+        endpoint = default_id(microphone);
+        next_device_check = 0;
         ComPtr<IMMDeviceEnumerator> devices;
         check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                IID_PPV_ARGS(&devices)));
@@ -87,6 +108,16 @@ struct Input {
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, second / 5,
                                  0, &format, nullptr));
         check(client->GetService(IID_PPV_ARGS(&capture)));
+    }
+
+    bool default_changed(int64_t time) {
+        if (time < next_device_check) return false;
+        next_device_check = time + second;
+        try {
+            return default_id(microphone) != endpoint;
+        } catch (HRESULT) {
+            return false;
+        }
     }
     ~Input() { if (client) client->Stop(); }
 
@@ -257,8 +288,8 @@ int16_t mix(int16_t a, int16_t b, uint64_t levels) {
 }
 } // namespace
 
-extern "C" int clip_audio(int source, uint64_t (*gains)(void*), void* ctx, Stop stop, Packet packet, Status status) {
-    if (!gains || !stop || !packet || (source != -1 && (source < 1 || source > 3))) return E_INVALIDARG;
+extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now)(void*), void* ctx, Stop stop, Packet packet, Status status) {
+    if (!gains || !source_now || !stop || !packet || (source != -1 && (source < 1 || source > 3))) return E_INVALIDARG;
     const char* stage = "initialization";
     try {
         Runtime runtime;
@@ -275,6 +306,8 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), void* ctx, Stop 
                           int64_t& retry, int64_t time, int64_t pos) {
             if (time < retry) return;
             try {
+                if (input && input->default_changed(time))
+                    input.reset();
                 if (!input) {
                     input = std::make_unique<Input>();
                     input->open(microphone);
@@ -290,6 +323,8 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), void* ctx, Stop 
         if (source > 0 && (source & 2)) update(mic, true, mic_retry, origin, 0);
         int64_t pos = 0;
         for (;;) {
+            if (source_now(ctx) != source)
+                return 1; // Rust reopens only the affected endpoint.
             const bool done = stop(ctx) != 0;
             const int64_t time = now();
             const int64_t wait = origin + ticks(pos + block + delay) - time;

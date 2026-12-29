@@ -148,7 +148,8 @@ struct Session {
     void apply_border_request() noexcept {
         if (!border_request) return;
         try {
-            if (border_request.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
+            auto state = border_request.Status();
+            if (state == winrt::Windows::Foundation::AsyncStatus::Started)
                 return;
             if (border_request.GetResults() == Access::Allowed) {
                 capture.IsBorderRequired(false);
@@ -218,6 +219,11 @@ struct Session {
             capture = pool.CreateCaptureSession(item);
             if (borderless && !desktop()) {
                 try {
+                    // Set this before requesting consent as well. Windows accepts the
+                    // property setter even when consent is still pending, and this
+                    // prevents the first captured frame from racing the async request.
+                    // If consent is denied, Windows intentionally ignores the value.
+                    capture.IsBorderRequired(false);
                     border_request = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless);
                     apply_border_request();
                 } catch (winrt::hresult_error const&) {
@@ -254,6 +260,13 @@ struct Session {
         if (height_cap > 0 && h > height_cap) {
             h = height_cap;
             w = int((int64_t(source.Width) * h + source.Height) / (2LL * source.Height)) * 2;
+        }
+        // Most hardware H.264 encoders reject ultra-wide 5K surfaces even
+        // though their height is within the selected cap. Keep the aspect
+        // ratio and fit the long edge to the broadly supported 4096 limit.
+        if (w > 4096) {
+            w = 4096;
+            h = int((int64_t(source.Height) * w + source.Width) / (2LL * source.Width)) * 2;
         }
         if (w < 16 || h < 16)
             winrt::throw_hresult(E_INVALIDARG);
@@ -716,9 +729,17 @@ struct Session {
     }
 
     void start_capture() {
-        // Consent can complete while the encoder opens. Apply it before
-        // Windows draws the first frame, then keep polling if still pending.
-        if (border_request) apply_border_request();
+        // Give the consent operation a short head start so the first frame is
+        // borderless when Windows can grant the capability. Do not wait forever
+        // for a prompt or a policy-controlled response.
+        if (border_request) {
+            const auto deadline = clock100() + 2 * second;
+            while (border_request && clock100() < deadline) {
+                apply_border_request();
+                if (border_request) Sleep(10);
+            }
+            apply_border_request();
+        }
         capture.StartCapture();
     }
 
@@ -754,7 +775,8 @@ struct Session {
         status(ctx, desktop() ? "Capturing primary display with hardware H.264"
                               : window ? "Capturing window with hardware H.264" : "Synthetic hardware H.264 test");
         FrameClock clock{clock100(), fps};
-        int64_t waiting = clock.start, visible_since = clock.start;
+        int64_t waiting = clock.start;
+        int64_t progress = clock.start;
         bool paused = false;
         while (!stop(ctx)) {
             if (border_request) apply_border_request();
@@ -767,20 +789,25 @@ struct Session {
                 paused = minimized;
                 if (!paused) {
                     force_next_image = true;
-                    visible_since = now;
+                    // A minimized or hidden window is an intentional hold. Do
+                    // not let the old media timestamp trip the recovery watch-
+                    // dog on the first frame after it becomes visible again.
+                    progress = now;
                 }
             }
             pump();
             if (credits) {
                 try {
+                    const auto before = last;
                     submit(clock.due(), paused, clock.duration());
+                    if (last != before)
+                        progress = now;
                 } catch (winrt::hresult_error const&) {
                     if (closed())
                         break;
                     throw;
                 }
-                if ((!last && !paused && now - visible_since > 5 * second) ||
-                    (last && now - last > 5 * second)) {
+                if (!paused && now - progress > 5 * second) {
                     stage =
                         last ? "waiting for a free capture surface" : "waiting for the first window frame";
                     winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
@@ -815,17 +842,22 @@ struct Session {
 };
 
 struct Runtime {
+    CO_MTA_USAGE_COOKIE mta = nullptr;
     Runtime() {
+        check_hresult(CoIncrementMTAUsage(&mta));
         winrt::init_apartment();
         auto hr = MFStartup(MF_VERSION);
         if (FAILED(hr)) {
             winrt::uninit_apartment();
+            CoDecrementMTAUsage(mta);
+            mta = nullptr;
             winrt::throw_hresult(hr);
         }
     }
     ~Runtime() {
         MFShutdown();
         winrt::uninit_apartment();
+        if (mta) CoDecrementMTAUsage(mta);
     }
 };
 } // namespace
@@ -849,7 +881,14 @@ extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, 
     } catch (...) {
         auto hr = winrt::to_hresult();
         char error[192];
-        std::snprintf(error, sizeof(error), "Video error while %s (0x%08X)", stage, unsigned(hr));
+        if (hr == HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED) ||
+            hr == HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE)) {
+            std::snprintf(error, sizeof(error),
+                          "Windows capture service is disabled while %s (0x%08X). Set Capture Service to Manual and retry.",
+                          stage, unsigned(hr));
+        } else {
+            std::snprintf(error, sizeof(error), "Video error while %s (0x%08X)", stage, unsigned(hr));
+        }
         status(ctx, error);
         return hr;
     }

@@ -124,6 +124,15 @@ impl Binding {
         }
     }
 
+    pub(super) fn ensure_registration(&self) {
+        // Rune and some overlays legitimately replace the process-wide raw
+        // keyboard registration. Reclaim it on the listener thread so a saved
+        // ordinary key cannot silently stop working after startup.
+        if registered_keyboard().is_none_or(|d| d.hwndTarget != self.window) {
+            let _ = register(keyboard(self.window));
+        }
+    }
+
     fn edge(&mut self, vk: u32, down: bool) -> bool {
         if vk != self.vk {
             return false;
