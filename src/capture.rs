@@ -22,6 +22,7 @@ unsafe extern "C" {
         kbps: i32,
         speed: i32,
         height: i32,
+        borderless: i32,
         ctx: *mut c_void,
         stop: Stop,
         packet: Option<extern "C" fn(*mut c_void, *const u8, usize, i64, i64, i32, i32, i32)>,
@@ -140,6 +141,22 @@ extern "C" fn gains(ctx: *mut c_void) -> u64 {
         .gains
         .load(Ordering::Relaxed)
 }
+fn game_borderless(hwnd: usize, s: &Settings) -> bool {
+    s.hide_game_border && !s.desktop && hwnd != 0 && hwnd != usize::MAX
+}
+
+#[test]
+fn hiding_capture_border_requires_an_opted_in_game() {
+    let mut cfg = Settings::default();
+    assert!(!game_borderless(42, &cfg));
+    cfg.hide_game_border = true;
+    assert!(game_borderless(42, &cfg));
+    assert!(!game_borderless(usize::MAX, &cfg));
+    assert!(!game_borderless(0, &cfg));
+    cfg.desktop = true;
+    assert!(!game_borderless(42, &cfg));
+}
+
 pub struct Session {
     ctx: Arc<Context>,
     pub hwnd: usize,
@@ -149,12 +166,13 @@ impl Session {
     pub fn start(hwnd: usize, s: &Settings) -> Self {
         Self::spawn(hwnd, s, false)
     }
-    pub fn window_preview(hwnd: usize, fps: u8) -> Self {
+    pub fn window_preview(hwnd: usize, fps: u8, hide_game_border: bool) -> Self {
         assert!(hwnd != 0 && hwnd != usize::MAX);
         Self::spawn(
             hwnd,
             &Settings {
                 fps: i32::from(fps),
+                hide_game_border,
                 audio: 0,
                 ..Settings::default()
             },
@@ -178,6 +196,7 @@ impl Session {
         let (fps, kbps, speed, source) =
             (s.fps, s.kbps, s.speed, if hwnd == 0 { -1 } else { s.audio });
         let height = s.height as i32;
+        let borderless = game_borderless(hwnd, s);
         // A sentinel is never sufficient on its own to authorize screen recording.
         if hwnd == usize::MAX && (!s.desktop || s.auto) {
             *ctx.note.lock().unwrap() = "Start full desktop capture manually.".into();
@@ -192,6 +211,7 @@ impl Session {
                     kbps,
                     speed,
                     height,
+                    i32::from(borderless),
                     Arc::as_ptr(&c).cast_mut().cast(),
                     stopping,
                     if preview_only { None } else { Some(video) },

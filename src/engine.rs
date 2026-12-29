@@ -395,7 +395,7 @@ fn run_in(
                 declined = None;
                 state.preview_target = path;
                 idle_rate = rate;
-                idle = Some(Session::window_preview(hwnd, rate));
+                idle = Some(Session::window_preview(hwnd, rate, cfg.hide_game_border));
             }
         }
         state.preview_error = declined.is_some() && preview_visible && armed.is_none();

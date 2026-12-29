@@ -1,29 +1,27 @@
 //! GitHub is the release authority. Never follow URLs supplied in release metadata,
 //! pass secrets on the command line, or run the downloaded program here.
+mod http;
 mod install;
+use http::api;
 
 use crate::ui::Model;
 use serde::Deserialize;
 use std::{
     env, fs,
-    io::{self, Read, Write},
-    os::windows::process::CommandExt,
-    path::PathBuf,
-    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 type Version = [u16; 3];
 const REPO: &str = "repositories/1515679954/releases"; // synx7/synxclip-recorder
 const INVALID: &str = "Missing or invalid release files. Try again later.";
-const ACCESS: &str = "Check your connection and GitHub CLI access to synx7/synxclip-recorder.";
+const ACCESS: &str = "Could not reach the public GitHub release. Check your connection.";
 const CANCELLED: &str = "Update cancelled.";
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
@@ -120,81 +118,6 @@ impl Release {
         }
         Ok(Some((v, asset, hash)))
     }
-}
-
-// Use installed copies only. Never resolve gh.exe relative to the recorder,
-// a downloaded game's working directory or a writable PATH entry.
-fn cli() -> Result<PathBuf> {
-    [
-        ("ProgramFiles", "GitHub CLI/gh.exe"),
-        ("LOCALAPPDATA", "Programs/GitHub CLI/gh.exe"),
-    ]
-    .into_iter()
-    .filter_map(|(var, suffix)| env::var_os(var).map(|p| PathBuf::from(p).join(suffix)))
-    .find(|p| p.is_absolute() && p.is_file())
-    .ok_or("Install GitHub CLI and sign in with access to synx7/synxclip-recorder.")
-}
-
-fn api<W: Write + Send + 'static>(
-    asset: Option<u64>,
-    limit: u64,
-    mut output: W,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<W> {
-    if cancelled() {
-        return Err(CANCELLED);
-    }
-    let gh = cli()?;
-    let mut cmd = Command::new(&gh);
-    cmd.current_dir(gh.parent().unwrap())
-        .args(["api", "--hostname", "github.com"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env_remove("GH_DEBUG")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .creation_flags(0x08000000);
-    if let Some(id) = asset {
-        cmd.args(["-H", "Accept: application/octet-stream"])
-            .arg(format!("{REPO}/assets/{id}"));
-    } else {
-        cmd.arg(format!("{REPO}/latest"));
-    }
-    let mut child = cmd.spawn().map_err(|_| ACCESS)?;
-    let mut pipe = child.stdout.take().unwrap().take(limit + 1);
-    let reader = thread::spawn(move || {
-        let n = io::copy(&mut pipe, &mut output)?;
-        Ok::<_, io::Error>((n, output))
-    });
-    let deadline = Instant::now() + Duration::from_secs(if asset.is_some() { 180 } else { 30 });
-    let status = loop {
-        if cancelled() || Instant::now() >= deadline {
-            break Err(if cancelled() {
-                CANCELLED
-            } else {
-                "GitHub timed out. Try again later."
-            });
-        }
-        match child.try_wait() {
-            Ok(Some(exit)) if exit.success() => break Ok(()),
-            Ok(None) => thread::sleep(Duration::from_millis(100)),
-            _ => break Err(ACCESS),
-        }
-    };
-    if status.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let result = reader.join();
-    status?;
-    let (n, output) = result
-        .map_err(|_| ACCESS)?
-        .map_err(|_| "Could not write the update. Check free disk space.")?;
-    if n > limit || (asset.is_some() && n != limit) {
-        return Err(INVALID);
-    }
-    Ok(output)
 }
 
 fn check(cancelled: &dyn Fn() -> bool, report: &dyn Fn(Status)) -> Result<Status> {

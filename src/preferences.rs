@@ -9,8 +9,8 @@ const SECTIONS: [(&str, f32); 7] = [
     ("Audio", 1713.),
     ("Keys", 2025.),
     ("Games", 2177.),
-    ("Storage", 2313.),
-    ("App", 2645.),
+    ("Storage", 2361.),
+    ("App", 2693.),
 ];
 const TOP: f32 = 43.;
 const TRACK: f32 = 920.;
@@ -571,6 +571,18 @@ fn game_settings(s: &Model) -> El {
             )
             .absolute(500., 39.),
         )
+        .child(
+            option("Hide game capture border", s.draft.hide_game_border, |s| {
+                s.draft.hide_game_border = !s.draft.hide_game_border;
+                s.changed();
+            })
+            .absolute(0., 93.),
+        )
+        .child(label(
+            "Applies to the next game capture if Windows allows it.",
+            315.,
+            108.,
+        ))
 }
 fn open(s: &mut Model, path: std::path::PathBuf) {
     if let Err(e) = std::fs::create_dir_all(&path)
@@ -951,6 +963,10 @@ mod tests {
                 );
                 assert!((rect[1] - 88.).abs() < 1., "{w} {name} {rect:?}");
                 assert_eq!(rt.find("nav-App").unwrap().1, 348.);
+                if i == 4 {
+                    let (x, y) = rt.find("Hide game capture border").unwrap();
+                    assert!(x > 0. && x < w && y > 88. && y < h);
+                }
                 if i == 6 {
                     for key in ["Automatic updates", "check-updates"] {
                         let (_, y) = rt.find(key).unwrap();

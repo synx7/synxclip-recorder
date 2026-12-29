@@ -6,7 +6,11 @@ Record game replays, save the last few seconds with a hotkey, and trim clips in 
 
 Run the standalone executable directly. It is unsigned. Recording requires a compatible hardware H.264 encoder. For library thumbnails and trimming, make sure `ffmpeg.exe` and `ffprobe.exe` are on your PATH.
 
-Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. The optional updater uses GitHub CLI. The recorder has no telemetry or account requirement. On first launch, synxclip registers itself to start in the system tray at Windows sign-in for that user. Launching the EXE again reopens the existing recorder in the same Windows session. Turn it off under Settings > App > Start with Windows.
+Local reconstruction of the replay recorder in Clip 1.0.1. The source in this folder is new Rust and C++ code. The original executable and its installer remain separate. The optional updater uses Windows HTTPS to read public GitHub releases. The recorder has no telemetry or account requirement. On first launch, synxclip registers itself to start in the system tray at Windows sign-in for that user. Launching the EXE again reopens the existing recorder in the same Windows session. Turn it off under Settings > App > Start with Windows.
+
+## Game capture border
+
+Under **Settings > Games**, turn on **Hide game capture border** to request a borderless game preview and replay at the next capture session. This setting defaults to off. Windows may ask for permission. If the request is unsupported or denied, recording continues with the normal border. Another application capturing the same window can still require the border. The red replay tray badge and full desktop capture indicator are unchanged.
 
 ## First use
 
@@ -33,7 +37,7 @@ Local reconstruction of the replay recorder in Clip 1.0.1. The source in this fo
 
 Starting with v0.1.6, **Settings > App > Automatic updates** is on by default. The first check runs 15 seconds after launch, including tray startup. Further checks run every six hours, with a retry after one hour on failure. **Check now** checks and installs even with the switch off. The status below the switch shows the result.
 
-Updates require [GitHub CLI](https://cli.github.com/) installed in the standard Windows GitHub CLI folder under Program Files or the current user's local Programs folder. Run `gh auth login` with an account that can read the private synx7/synxclip-recorder repository. The CLI handles authentication. synxclip stores no token. If GitHub is unreachable or access is missing, recording still works.
+Starting with v0.1.8, synxclip checks public releases over HTTPS using WinHTTP. No GitHub account, token or CLI is needed. If GitHub is unreachable or rate limited, recording continues and automatic checks retry later. The older v0.1.6 and v0.1.7 updaters require a working GitHub CLI sign-in to fetch this release. If you do not have that, [download the latest EXE](https://github.com/synx7/synxclip-recorder/releases/latest/download/synxclip.exe) once. Save your replay before you quit and replace the old copy.
 
 The updater trusts the [latest stable release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) in GitHub repository 1515679954. Publish a tag such as `v0.1.7` and attach `synxclip.exe` with the same Windows file version. Downloads must match the [asset size and SHA-256 digest](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) from GitHub and the synxclip product name. These checks rely on GitHub and the repository's publishers. Builds are unsigned.
 
@@ -52,7 +56,7 @@ cargo run --release --example check_encoder -- target/sample.mp4 -1 5
 .\target\release\synxclip.exe --check-lifecycle
 ```
 
-The optional GitHub upgrade test runs only when SYNXCLIP_TEST_OLD_EXE points to a trusted older local synxclip build. It starts a disposable copy in lifecycle test mode and verifies the download, replacement, second copy and backup. The ignored media tests require a hardware encoder, ffprobe and FFmpeg. They cover preview activation and suspension, both trim modes, decoded video and audio, and failed exports. The background save test posts a save message to the test process's own Windows queue twice with the UI closed and decodes both files. It uses generated frames and synthetic sound. The lifecycle check cycles open and closed windows twice with the recorder disabled. The sample writer refuses to overwrite an existing file.
+The optional GitHub upgrade test uses public HTTPS and runs only when SYNXCLIP_TEST_OLD_EXE points to a trusted older local synxclip build. It starts a disposable copy in lifecycle test mode and verifies the download, replacement, second copy and backup. The ignored media tests require a hardware encoder, ffprobe and FFmpeg. They cover preview activation and suspension, both trim modes, decoded video and audio, and failed exports. The background save test posts a save message to the test process's own Windows queue twice with the UI closed and decodes both files. It uses generated frames and synthetic sound. The lifecycle check cycles open and closed windows twice with the recorder disabled. The sample writer refuses to overwrite an existing file.
 
 ## Verification scope
 

@@ -9,6 +9,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -55,6 +56,7 @@ struct Session {
     Packet packet;
     Status status;
     Preview preview;
+    bool borderless;
     // The preview has its own output transform. Never change the encoder's
     // color space, submit an extra encode, or wait for a readback fence.
     struct Monitor {
@@ -101,6 +103,27 @@ struct Session {
     bool drained = false, force_next_image = true;
     MFT_OUTPUT_STREAM_INFO info{};
     std::vector<uint8_t> sps, pps, augmented;
+
+    // Request only for explicitly opted-in game windows. Check completion on
+    // this session's own thread so consent never blocks video, audio or exit.
+    using Access = winrt::Windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+    winrt::Windows::Foundation::IAsyncOperation<Access> border_request{nullptr};
+    void apply_border_request() noexcept {
+        if (!border_request) return;
+        try {
+            if (border_request.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
+                return;
+            if (border_request.GetResults() == Access::Allowed) {
+                capture.IsBorderRequired(false);
+                std::fprintf(stderr, "Game capture border required: %d\n", int(capture.IsBorderRequired()));
+            } else {
+                std::fprintf(stderr, "Windows kept the game capture border.\n");
+            }
+        } catch (winrt::hresult_error const&) {
+            std::fprintf(stderr, "Game capture border control unavailable.\n");
+        }
+        border_request = nullptr;
+    }
 
     ~Session() noexcept {
         try {
@@ -156,6 +179,14 @@ struct Session {
             pool = Direct3D11CaptureFramePool::CreateFreeThreaded(wrapped, Pixel::B8G8R8A8UIntNormalized, 2,
                                                                   source);
             capture = pool.CreateCaptureSession(item);
+            if (borderless && !desktop()) {
+                try {
+                    border_request = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless);
+                    apply_border_request();
+                } catch (winrt::hresult_error const&) {
+                    std::fprintf(stderr, "Windows borderless capture permission unavailable.\n");
+                }
+            }
             // Older Windows builds lack this control. The local scheduler still caps FPS.
             try {
                 capture.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{second / fps});
@@ -645,6 +676,7 @@ struct Session {
             stage = "previewing selected game window";
             capture.StartCapture();
             while (!stop(ctx) && !closed()) {
+                if (border_request) apply_border_request();
                 if (IsIconic(window) || !IsWindowVisible(window)) {
                     Sleep(100);
                     continue;
@@ -672,6 +704,7 @@ struct Session {
         int64_t next = clock100(), waiting = next, visible_since = next;
         bool paused = false;
         while (!stop(ctx)) {
+            if (border_request) apply_border_request();
             if (closed())
                 break;
             auto now = clock100();
@@ -745,7 +778,7 @@ struct Runtime {
 };
 } // namespace
 
-extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, int height, void* ctx, int (*stop)(void*),
+extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, int height, int borderless, void* ctx, int (*stop)(void*),
                           Packet packet, Status status, Preview preview) noexcept {
     if (!stop || (!packet && (!preview || !hwnd || hwnd == UINTPTR_MAX)) || !status || fps < 1 || fps > 240 || kbps < 100 || kbps > 500000 ||
         quality_speed < -1 || quality_speed > 100 || height < 0 || height > 4320 || (height & 1))
@@ -753,7 +786,7 @@ extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, 
     const char* stage = "starting Media Foundation";
     try {
         Runtime runtime;
-        Session s{reinterpret_cast<HWND>(hwnd), fps, kbps * 1000, quality_speed, height, ctx, stop, packet, status, preview};
+        Session s{reinterpret_cast<HWND>(hwnd), fps, kbps * 1000, quality_speed, height, ctx, stop, packet, status, preview, borderless != 0};
         try {
             s.run();
         } catch (...) {

@@ -86,6 +86,8 @@ pub struct Settings {
     #[serde(default)]
     pub hide_idle_preview: bool,
     #[serde(default)]
+    pub hide_game_border: bool,
+    #[serde(default)]
     pub gains: [i32; 2],
     #[serde(default)]
     pub folder: Option<PathBuf>,
@@ -121,6 +123,7 @@ impl Default for Settings {
             auto: false,
             manual_start: false,
             hide_idle_preview: false,
+            hide_game_border: false,
             gains: [0; 2],
             folder: None,
             close: Close::Tray,
@@ -432,6 +435,7 @@ mod tests {
         let mut s = Settings {
             seconds: 300,
             disable_updates: true,
+            hide_game_border: true,
             gains: [-60, 6],
             fps: 240,
             height: 888,

@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Write;
+use std::{io::Write, os::windows::process::CommandExt, path::PathBuf, process::Command};
 
 #[test]
 fn opt_out_allows_manual_checks_and_enabled_launches_check_automatically() {
@@ -126,7 +126,7 @@ fn corrupt_download_is_removed_and_original_untouched() {
 // Optional integration test. Only use a trusted older local synxclip build.
 // The downloaded asset is verified and installed in a scratch directory, never run.
 #[test]
-#[ignore = "requires SYNXCLIP_TEST_OLD_EXE, private repo access and GitHub CLI"]
+#[ignore = "requires SYNXCLIP_TEST_OLD_EXE, public GitHub release and internet access"]
 fn github_upgrade_of_running_copy() {
     let Some(old) = env::var_os("SYNXCLIP_TEST_OLD_EXE") else {
         return;
@@ -175,4 +175,12 @@ fn github_upgrade_of_running_copy() {
         fs::remove_file(dir.join(name)).unwrap();
     }
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn public_download_respects_cancellation_before_network_access() {
+    assert_eq!(
+        api(None, 1024, Vec::new(), &|| true).unwrap_err(),
+        CANCELLED
+    );
 }

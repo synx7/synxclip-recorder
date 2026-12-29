@@ -222,6 +222,7 @@ impl Model {
             || old.other_games != self.applied.other_games
             || old.desktop != self.applied.desktop
             || old.hide_idle_preview != self.applied.hide_idle_preview
+            || old.hide_game_border != self.applied.hide_game_border
         {
             self.update_preview();
         }
