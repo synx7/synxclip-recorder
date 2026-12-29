@@ -198,9 +198,6 @@ fn retry_delay(note: &str, attempts: u32) -> Option<Duration> {
         .any(|code| note.contains(code)))
     .then(|| Duration::from_secs(1 << attempts))
 }
-fn mic_enabled(cfg: &Settings) -> bool {
-    cfg.audio & 2 != 0 && cfg.gains[1] > -60
-}
 pub fn run(
     ui: AppHandle<Model>,
     rx: Receiver<Command>,
@@ -394,9 +391,10 @@ fn run_in(
                     };
                     if let Some(s) = &session {
                         s.resize(&next);
-                        if current.audio != next.audio {
-                            s.set_audio(&next);
-                        }
+                    }
+                    // Saves can still use the stopped session during recovery.
+                    if let Some((_, stopped)) = &fallback {
+                        stopped.set_audio(&next);
                     }
                     *current = next;
                     // Revoke on the engine thread before the next queued save,
@@ -693,7 +691,7 @@ fn run_in(
             .or(idle.as_ref())
             .is_some_and(|s| windows::minimized(s.hwnd));
         state.active = session.is_some();
-        state.live_mic = state.active && armed.as_ref().is_some_and(mic_enabled);
+        state.live_mic = state.active && armed.as_ref().is_some_and(|s| s.audio_inputs() & 2 != 0);
         state.audio_warning = session
             .as_ref()
             .map(Session::audio_warning)

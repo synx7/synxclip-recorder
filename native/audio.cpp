@@ -289,7 +289,7 @@ int16_t mix(int16_t a, int16_t b, uint64_t levels) {
 } // namespace
 
 extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now)(void*), void* ctx, Stop stop, Packet packet, Status status) {
-    if (!gains || !source_now || !stop || !packet || (source != -1 && (source < 1 || source > 3))) return E_INVALIDARG;
+    if (!gains || !source_now || !stop || !packet || !source || source < -3 || source > 3) return E_INVALIDARG;
     const char* stage = "initialization";
     try {
         Runtime runtime;
@@ -319,8 +319,11 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
                 retry = time + 2 * second;
             }
         };
+        // Consent can change while Media Foundation initializes.
+        if (source_now(ctx) != source) return 0;
         if (source > 0 && (source & 1)) update(system, false, system_retry, origin, 0);
-        if (source > 0 && (source & 2)) update(mic, true, mic_retry, origin, 0);
+        if (source > 0 && (source & 2) && source_now(ctx) == source)
+            update(mic, true, mic_retry, origin, 0);
         int64_t pos = 0;
         for (;;) {
             const int requested = source_now(ctx);
@@ -352,7 +355,8 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
             }
             if (source > 0 && !done) {
                 if (source & 1) update(system, false, system_retry, time, pos);
-                if (source & 2) update(mic, true, mic_retry, time, pos);
+                if ((source & 2) && source_now(ctx) == source)
+                    update(mic, true, mic_retry, time, pos);
                 const int next = source & ((system ? 0 : 1) | (mic ? 0 : 2));
                 if (missing != next && status) {
                     missing = next;
@@ -367,8 +371,11 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), int (*source_now
                 Pcm pcm;
                 const auto levels = gains(ctx);
                 for (int i = 0; i < block; ++i) {
-                    if (source == -1) {
-                        const auto test = static_cast<int16_t>(8000 * std::sin((pos + i) * 0.1));
+                    if (source < 0) {
+                        // Distinct test tones exercise the real mixer and AAC encoder.
+                        const auto a = (-source & 1) ? static_cast<int16_t>(8000 * std::sin((pos + i) * 0.1)) : 0;
+                        const auto b = (-source & 2) ? static_cast<int16_t>(8000 * std::sin((pos + i) * 0.3)) : 0;
+                        const auto test = mix(a, b, levels);
                         pcm[i] = {test, test};
                     } else {
                         const auto a = system ? system->take(pos + i) : Stereo{};

@@ -59,7 +59,7 @@ extern "C" void clip_microphone(wchar_t* out, size_t count) {
     PropVariantClear(&value);
 }
 
-// Only called following a successful export and an explicit opt-in.
+// Only after confirmation in Moments or a successful opt-in trim export.
 extern "C" bool clip_recycle(const wchar_t* path) {
     Apartment apt;
     ComPtr<IFileOperation> op;
@@ -68,7 +68,7 @@ extern "C" bool clip_recycle(const wchar_t* path) {
     return GetDriveTypeW(std::wstring(path,3).c_str())==DRIVE_FIXED &&
            SUCCEEDED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&op))) &&
            SUCCEEDED(SHCreateItemFromParsingName(path,nullptr,IID_PPV_ARGS(&item))) &&
-           SUCCEEDED(op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOERRORUI)) &&
+           SUCCEEDED(op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOERRORUI | FOF_WANTNUKEWARNING)) &&
            SUCCEEDED(op->DeleteItem(item.Get(),nullptr)) && SUCCEEDED(op->PerformOperations()) &&
            SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && !aborted;
 }

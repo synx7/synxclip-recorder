@@ -51,6 +51,9 @@ struct Context {
     audio_open: AtomicBool,
     audio_ready: Condvar,
     audio_source: AtomicI32,
+    // One audio worker owns each encoder until clip_audio returns. Reject
+    // its delayed output, including drain packets, across a microphone mute.
+    reset_audio: AtomicBool,
     gains: AtomicU64,
     preview_fps: AtomicU8,
     preview_busy: OnceLock<Arc<AtomicBool>>,
@@ -70,12 +73,18 @@ impl Context {
             audio_open: AtomicBool::new(source != 0),
             audio_ready: Condvar::new(),
             audio_source: AtomicI32::new(source),
+            reset_audio: AtomicBool::new(false),
             gains: AtomicU64::new(levels(s.gains)),
             preview_fps: AtomicU8::new(0),
             preview_busy: OnceLock::new(),
             preview_ready: OnceLock::new(),
             preview: Mutex::new(None),
         }
+    }
+    fn begin_audio(&self) -> i32 {
+        let _ring = self.replay.lock().unwrap();
+        self.reset_audio.store(false, Ordering::Release);
+        self.audio_source.load(Ordering::Acquire)
     }
     // While audio is closed no packet can arrive, so a save must not wait.
     fn set_audio_open(&self, open: bool) {
@@ -207,6 +216,9 @@ extern "C" fn audio(ctx: *mut c_void, data: *const u8, len: usize, pts: i64, dur
         return;
     }
     let mut ring = c.replay.lock().unwrap();
+    if c.reset_audio.load(Ordering::Acquire) {
+        return;
+    }
     ring.audio(unsafe { std::slice::from_raw_parts(data, len) }, pts, dur);
     c.audio_end
         .fetch_max(pts.saturating_add(dur), Ordering::Release);
@@ -231,9 +243,15 @@ extern "C" fn gains(ctx: *mut c_void) -> u64 {
         .load(Ordering::Relaxed)
 }
 extern "C" fn audio_source(ctx: *mut c_void) -> i32 {
-    unsafe { &*ctx.cast::<Context>() }
-        .audio_source
-        .load(Ordering::Acquire)
+    let c = unsafe { &*ctx.cast::<Context>() };
+    if c.reset_audio.load(Ordering::Acquire) {
+        return 0;
+    }
+    c.audio_source.load(Ordering::Acquire)
+}
+fn source_for(hwnd: usize, inputs: i32) -> i32 {
+    // Synthetic sessions must never open real devices, even on live edits.
+    if hwnd == 0 { -inputs } else { inputs }
 }
 fn game_borderless(hwnd: usize, s: &Settings) -> bool {
     // Game capture should never surprise the player with Windows' yellow
@@ -274,8 +292,8 @@ impl Session {
         )
     }
     fn spawn(hwnd: usize, s: &Settings, preview_only: bool) -> Self {
-        let (fps, kbps, speed, source) =
-            (s.fps, s.kbps, s.speed, if hwnd == 0 { -1 } else { s.audio });
+        let (fps, kbps, speed) = (s.fps, s.kbps, s.speed);
+        let source = source_for(hwnd, s.audio_inputs());
         let ctx = Arc::new(Context::new(s, source));
         let mut threads = Vec::new();
         let c = ctx.clone();
@@ -323,7 +341,7 @@ impl Session {
                         continue;
                     }
                     run_audio(&c.stop, || {
-                        selected = c.audio_source.load(Ordering::Acquire);
+                        selected = c.begin_audio();
                         if selected == 0 {
                             return 0;
                         }
@@ -408,18 +426,12 @@ impl Session {
         Ok(move || ctx.finish_save(saved, Duration::from_millis(200)))
     }
     pub fn resize(&self, cfg: &Settings) {
-        self.set_gains(cfg);
+        self.set_audio(cfg);
         self.ctx
             .replay
             .lock()
             .unwrap()
             .set_limits(cfg.seconds, cfg.cap());
-    }
-    pub fn set_gains(&self, cfg: &Settings) {
-        self.set_gains_values(cfg.gains);
-    }
-    pub fn set_gains_values(&self, gains: [i32; 2]) {
-        self.ctx.gains.store(levels(gains), Ordering::Relaxed);
     }
     fn wake_audio(&self) {
         if let Some(audio) = self.threads.get(1) {
@@ -427,7 +439,20 @@ impl Session {
         }
     }
     pub fn set_audio(&self, cfg: &Settings) {
-        self.ctx.audio_source.store(cfg.audio, Ordering::Release);
+        let c = &self.ctx;
+        let next = source_for(self.hwnd, cfg.audio_inputs());
+        let mut ring = c.replay.lock().unwrap();
+        c.gains.store(levels(cfg.gains), Ordering::Release);
+        let old = c.audio_source.swap(next, Ordering::AcqRel);
+        if old.abs() & 2 != 0 && next.abs() & 2 == 0 {
+            c.reset_audio.store(true, Ordering::Release);
+            ring.discard_audio();
+            c.audio_end.store(0, Ordering::Release);
+        }
+        drop(ring);
+        if old == next {
+            return;
+        }
         self.wake_audio();
     }
     pub fn stop(&mut self) -> bool {
@@ -543,6 +568,106 @@ fn feed(c: &Context, pts: i64, video_frame: bool) {
     } else {
         audio(ctx, data.as_ptr(), 1, pts, 500);
     }
+}
+
+#[test]
+fn muting_revokes_buffered_and_delayed_mic_packets_even_after_quick_unmute() {
+    for (audio, gain) in [(1, 0), (3, -60), (0, 0)] {
+        let c = Arc::new(Context::new(&Settings::default(), 3));
+        let session = Session {
+            ctx: c.clone(),
+            hwnd: 1,
+            threads: vec![],
+        };
+        feed(&c, 0, true);
+        feed(&c, 0, false);
+        assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
+        let mut cfg = Settings {
+            audio,
+            gains: [0, gain],
+            ..Default::default()
+        };
+        session.resize(&cfg);
+        assert_eq!(c.audio_source.load(Ordering::Acquire), audio & 1);
+        assert_eq!(session.stats().1, 1, "keep video only");
+        assert_eq!(session.retained_bytes(), 1);
+        feed(&c, 500, false);
+        assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
+        cfg.audio = 3;
+        cfg.gains[1] = 0;
+        session.set_audio(&cfg);
+        feed(&c, 500, false);
+        assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
+        assert_eq!(c.begin_audio(), 3);
+        feed(&c, 500, false);
+        assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
+    }
+}
+
+#[test]
+#[ignore = "Windows hardware encoder and FFmpeg required"]
+fn saved_replay_after_mute_has_system_tone_but_no_mic_tone() {
+    let mut cfg = Settings {
+        audio: 3,
+        ..Default::default()
+    };
+    let mut session = Session::start(0, &cfg);
+    let measure = |snapshot: Snapshot, name: &str| {
+        let path =
+            std::env::temp_dir().join(format!("synxclip-tones-{}-{name}.mp4", std::process::id()));
+        snapshot.write_mp4(&path).unwrap();
+        let output = std::process::Command::new("ffmpeg.exe")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&path)
+            .args([
+                "-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_file(path).unwrap();
+        let samples: Vec<_> = output
+            .stdout
+            .chunks_exact(4)
+            .map(|x| f32::from_le_bytes(x.try_into().unwrap()) as f64)
+            .collect();
+        assert!(samples.len() > 24000);
+        // Check every block, including the first after the encoder restarts.
+        let peak = |freq: f64| {
+            samples
+                .chunks(2048)
+                .map(|block| {
+                    let (mut x, mut y) = (0., 0.);
+                    for (i, sample) in block.iter().enumerate() {
+                        let (s, c) = (i as f64 * freq).sin_cos();
+                        x += sample * c;
+                        y += sample * s;
+                    }
+                    x.hypot(y) / 2048.
+                })
+                .fold(0., f64::max)
+        };
+        let tones = (peak(0.1), peak(0.3));
+        eprintln!("{name} system and microphone peaks {tones:?}");
+        tones
+    };
+    thread::sleep(Duration::from_secs(2));
+    let before = session.snapshot().unwrap();
+    cfg.audio = 1;
+    session.resize(&cfg);
+    let immediate = session.snapshot().unwrap();
+    assert!(immediate.video_end() >= before.video_end());
+    assert_eq!(immediate.audio_packets(), 0);
+    thread::sleep(Duration::from_secs(2));
+    assert!(session.stop());
+    let (system, mic) = measure(before, "before");
+    assert!(system > 0.05 && mic > 0.05);
+    let (system, mic) = measure(session.snapshot().unwrap(), "after");
+    assert!(system > 0.05 && mic < 0.005);
 }
 
 #[test]

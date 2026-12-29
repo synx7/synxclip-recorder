@@ -577,11 +577,15 @@ fn audio(s: &Model) -> El {
                     } else {
                         "Mic off - applying change"
                     }
+                } else if !enabled {
+                    "Off"
+                } else if db <= -60 {
+                    "Muted"
                 } else {
                     &s.prefs.microphone
                 },
                 14.,
-                if enabled { GREY } else { "#404040" },
+                GREY,
             ))
         }
         let track = slider(&format!("{name} volume"), move |d, v| {
@@ -607,7 +611,10 @@ fn audio(s: &Model) -> El {
             )
             .child(track.opacity(if enabled { 1. } else { 0.35 }));
     }
-    panel
+    panel.child(txt(
+        "Muting the mic clears buffered audio. System audio can still include mic monitoring and voice chat.",
+        14., GREY,
+    ).absolute(0., 270.))
 }
 fn keys(s: &Model) -> El {
     let single = s.draft.keys[0].single();
@@ -1203,6 +1210,17 @@ mod tests {
             assert!(rx.try_iter().all(|cmd| matches!(cmd, Command::Bind(_))));
             // Exercise the UI -> settings file -> engine path, including the
             // original bug where a pending FPS edit swallowed the mute.
+            click(&mut rt, "nav-Audio");
+            click(&mut rt, "Microphone");
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::Apply(s)) if s.audio_inputs() == 3 && s.fps == 60)
+            );
+            click(&mut rt, "Microphone");
+            assert!(matches!(rx.try_recv(), Ok(Command::Apply(s)) if s.audio_inputs() == 1));
+            assert_eq!(Settings::load().audio, 1);
+            // Recovering the previous profile must never resurrect a live mic.
+            fs::write(settings::root().join("settings.json"), b"{").unwrap();
+            assert_eq!(Settings::load().audio, 1);
             let m = &mut rt.state;
             m.draft.audio = 3;
             m.draft.recycle = true;

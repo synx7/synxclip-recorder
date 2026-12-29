@@ -114,6 +114,14 @@ impl Trim {
 }
 
 #[derive(Default)]
+enum Delete {
+    #[default]
+    Idle,
+    Confirm(FileKey),
+    Moving,
+}
+
+#[derive(Default)]
 pub struct Library {
     clips: Vec<Clip>,
     total_bytes: u64,
@@ -125,6 +133,7 @@ pub struct Library {
     poster: Option<Pixels>,
     trim: Option<Trim>,
     pending_trim: Option<Request>,
+    delete: Delete,
     player: Option<rune::Player>,
     cursor: f64,
     playing: bool,
@@ -320,7 +329,7 @@ impl Library {
         }
     }
     pub fn viewing(&self) -> bool {
-        self.trimming() || self.player.is_some()
+        self.trimming() || self.player.is_some() || !matches!(self.delete, Delete::Idle)
     }
     pub fn mute_for_capture(&mut self) {
         if let Some(p) = &self.player {
@@ -329,6 +338,7 @@ impl Library {
         }
     }
     pub fn pause(&mut self) {
+        self.cancel_delete();
         if self.pending_trim.take().is_some() {
             self.note.clear();
         }
@@ -338,12 +348,34 @@ impl Library {
         self.playing = false;
     }
     pub fn leave(&mut self) {
+        self.cancel_delete();
         self.pending_trim = None;
         if let Some(player) = self.player.take() {
             player.pause();
         }
         self.playing = false;
         self.cursor = 0.;
+    }
+    fn cancel_delete(&mut self) {
+        if matches!(self.delete, Delete::Confirm(_)) {
+            self.delete = Delete::Idle;
+        }
+    }
+    fn ask_delete(&mut self) {
+        if self.trimming() || !matches!(self.delete, Delete::Idle) {
+            return;
+        }
+        let Some(c) = self.clips.get(self.index) else {
+            return;
+        };
+        let Some(modified) = c.modified else { return };
+        let key = FileKey {
+            path: c.path.clone(),
+            size: c.size,
+            modified,
+        };
+        self.pause();
+        self.delete = Delete::Confirm(key);
     }
     fn close_view(&mut self, handle: Option<AppHandle<Model>>, dir: PathBuf) {
         if self.trim.as_ref().is_some_and(|t| t.saving) {
@@ -1107,6 +1139,13 @@ fn back(m: &mut Model) {
         .close_view(m.handle.clone(), m.applied.directory())
 }
 pub fn key(m: &mut Model, key: &rune::Key) -> bool {
+    if !matches!(m.library.delete, Delete::Idle) {
+        if matches!(key, rune::Key::Escape) {
+            m.library.cancel_delete();
+            return true;
+        }
+        return false;
+    }
     if !m.library.viewing() {
         return false;
     }
@@ -1136,6 +1175,68 @@ fn external(m: &mut Model) {
     {
         l.note = e.to_string();
     }
+}
+
+fn recycle_clip(key: &FileKey, directory: &Path) -> Result<(), &'static str> {
+    let path = &key.path;
+    if path.parent() != Some(directory)
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        || !fs::symlink_metadata(path).is_ok_and(|f| {
+            f.is_file()
+                && !f.is_symlink()
+                && f.len() == key.size
+                && f.modified().ok() == Some(key.modified)
+        })
+    {
+        return Err("Clip changed or moved. Select it again.");
+    }
+    if !crate::windows::recycle(path) || !matches!(path.try_exists(), Ok(false)) {
+        return Err("Couldn't move the clip to the Recycle Bin. Close other players and retry.");
+    }
+    Ok(())
+}
+
+fn confirm_delete(m: &mut Model) {
+    let Some(handle) = m.handle.clone() else {
+        return;
+    };
+    let l = &mut m.library;
+    let Delete::Confirm(key) = &l.delete else {
+        return;
+    };
+    let key = key.clone();
+    let dir = m.applied.directory();
+    let generation = l.generation;
+    l.delete = Delete::Moving;
+    l.leave();
+    l.request.store(false, Ordering::Release);
+    l.clips[l.index].cancel();
+    let mut jobs = EXPORTS.lock().unwrap();
+    jobs.retain(|job| !job.is_finished());
+    jobs.push(thread::spawn(move || {
+        let result = recycle_clip(&key, &dir);
+        let ui = handle.clone();
+        handle.update(move |m, _| {
+            let l = &mut m.library;
+            if l.generation == generation {
+                l.delete = Delete::Idle;
+                l.refresh(ui, m.applied.directory());
+            } else if result.is_ok()
+                && dir == m.applied.directory()
+                && l.active.load(Ordering::Acquire)
+            {
+                l.refresh(ui, dir);
+            }
+            m.toast(
+                result
+                    .err()
+                    .unwrap_or("Clip moved to the Recycle Bin.")
+                    .into(),
+            );
+        });
+    }));
 }
 
 fn export(path: &Path, start: f64, duration: f64, exact: bool) -> Result<PathBuf, String> {
@@ -1482,11 +1583,75 @@ fn shelf(l: &Library, j: usize, w: f32) -> El {
         .child(strip)
 }
 
+fn delete_button() -> El {
+    button("clip-delete", "Delete", 82., false, |m| {
+        m.library.ask_delete()
+    })
+    .hover(rune::hex("#912e37").unwrap())
+}
+
+fn delete_prompt(l: &Library, c: &Clip, w: f32, h: f32) -> El {
+    let mut panel = col()
+        .absolute((w - 480.) * 0.5, (h - 200.) * 0.5)
+        .size(480., 200.)
+        .gap(16.)
+        .px(28.)
+        .py(28.)
+        .radius(18.)
+        .fill(rune::hex("#171717").unwrap())
+        .child(display("Move clip to Recycle Bin?", 22., WHITE))
+        .child(
+            txt(
+                &c.path.file_name().unwrap_or_default().to_string_lossy(),
+                15.,
+                GREY,
+            )
+            .w(424.)
+            .truncate(),
+        );
+    if matches!(l.delete, Delete::Moving) {
+        panel = panel.child(txt("Moving clip…", 14., GREY));
+    } else {
+        panel = panel.child(
+            row()
+                .absolute(160., 116.)
+                .size(292., 56.)
+                .gap(8.)
+                .child(button("cancel-delete", "Cancel", 94., false, |m| {
+                    m.library.cancel_delete()
+                }))
+                .child(
+                    button(
+                        "confirm-delete",
+                        "Move to Recycle Bin",
+                        190.,
+                        false,
+                        confirm_delete,
+                    )
+                    .fill(rune::hex("#a32b37").unwrap())
+                    .hover(rune::hex("#bc3442").unwrap()),
+                ),
+        );
+    }
+    el().size(w, h)
+        .fill(Color::BLACK)
+        .child(backdrop(l, c, w, h, false))
+        .child(
+            el().absolute(0., 0.)
+                .size(w, h)
+                .fill(Color::BLACK.alpha(0.55)),
+        )
+        .child(panel)
+}
+
 pub fn moments(s: &Model, w: f32, h: f32) -> El {
     let l = &s.library;
     let Some(c) = l.clips.get(l.index) else {
         return el().size(w, h);
     };
+    if !matches!(l.delete, Delete::Idle) {
+        return delete_prompt(l, c, w, h);
+    }
     if let Some(t) = &l.trim {
         return editor(l, c, t, s.applied.recycle, w, h);
     }
@@ -1538,15 +1703,16 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
         .child(
             display(&c.title, 70., WHITE)
                 .absolute(40., 278.)
-                .w((w - 270.).max(160.))
+                .w((w - 352.).max(160.))
                 .truncate(),
         )
         .child(
             txt(&info, 14., GREY)
                 .absolute(40., 366.)
-                .w((w - 260.).max(160.))
+                .w((w - 342.).max(160.))
                 .truncate(),
         )
+        .child(delete_button().absolute(w - 276., 329.))
         .child(
             button("clip-trim", "Trim", 66., false, |m| {
                 m.library
@@ -1649,10 +1815,11 @@ fn viewer(l: &Library, p: &rune::Player, c: &Clip, w: f32, h: f32) -> El {
         )
         .child(
             txt(&c.title, 16., GREY)
-                .w(w - 660.)
+                .w((w - 742.).max(0.))
                 .truncate()
                 .absolute(322., h - 57.),
         )
+        .child(delete_button().absolute(w - 382., h - 76.))
         .child(mute(l).absolute(w - 300., h - 76.))
         .child(
             button("edit", "Trim", 80., false, |m| {
@@ -1927,6 +2094,81 @@ mod tests {
         fs::create_dir(&d).unwrap();
         d
     }
+    #[test]
+    fn moments_delete_requires_confirmation_and_targets_selected_clip() {
+        let dir = dir("delete-ui");
+        for name in ["one.mp4", "two.mp4"] {
+            fs::write(dir.join(name), b"demo").unwrap();
+        }
+        let mut m = Model::new(mpsc::channel().0, Default::default());
+        let l = &mut m.library;
+        (l.clips, l.total_bytes, l.backup_bytes) = scan(&dir);
+        let selected = l.clips[1].path.clone();
+        l.ready = true;
+        l.groups = group_by_day(&l.clips);
+        let mut rt = rune::Runtime::new(
+            m,
+            crate::ui::view,
+            (940., 626.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        fn click(rt: &mut rune::Runtime<Model>, name: &str) {
+            for _ in 0..4 {
+                rt.frame(1. / 60.);
+            }
+            let (x, y) = rt.find(name).unwrap_or_else(|| panic!("missing {name}"));
+            let y = y.min(590.);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1. / 60.);
+        }
+        click(&mut rt, &selected.to_string_lossy());
+        assert_eq!(rt.state.library.index, 1);
+        click(&mut rt, "clip-delete");
+        assert!(matches!(&rt.state.library.delete, Delete::Confirm(k) if k.path == selected));
+        assert!(rt.state.library.viewing());
+        rt.frame(1. / 60.);
+        assert!(rt.find("confirm-delete").is_some());
+        click(&mut rt, "cancel-delete");
+        assert!(!rt.state.library.viewing());
+        click(&mut rt, "clip-delete");
+        assert!(key(&mut rt.state, &rune::Key::Escape));
+        assert!(!rt.state.library.viewing());
+        assert_eq!(scan(&dir).0.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recycle_rejects_replaced_or_unrelated_files() {
+        let dir = dir("delete-check");
+        let path = dir.join("clip.mp4");
+        fs::write(&path, b"old").unwrap();
+        let key = FileKey::read(&path).unwrap();
+        assert!(recycle_clip(&key, &dir.join("other")).is_err());
+        fs::write(&path, b"replacement").unwrap();
+        assert!(recycle_clip(&key, &dir).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Windows Recycle Bin on a local disk required"]
+    fn recycle_moves_only_the_requested_test_clip() {
+        let dir = dir("recycle");
+        let path = dir.join(format!("synxclip-recycle-test-{}.mp4", std::process::id()));
+        fs::write(&path, b"disposable test").unwrap();
+        fs::write(dir.join("keep.mp4"), b"keep").unwrap();
+        recycle_clip(&FileKey::read(&path).unwrap(), &dir).unwrap();
+        let (clips, bytes, _) = scan(&dir);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].path, dir.join("keep.mp4"));
+        assert_eq!(bytes, 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn large_shelf_only_mounts_nearby_cards() {
         let mut m = Model::new(mpsc::channel().0, Default::default());

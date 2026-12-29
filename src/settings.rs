@@ -208,6 +208,11 @@ pub fn same_game(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 impl Settings {
+    /// A muted input must not keep an open capture stream.
+    pub fn audio_inputs(&self) -> i32 {
+        self.audio & (i32::from(self.gains[0] > -60) | (i32::from(self.gains[1] > -60) << 1))
+    }
+
     pub fn select_save_mode(&mut self, single: bool) {
         if self.keys[0].single() == single {
             return;
@@ -266,9 +271,11 @@ impl Settings {
                 return s;
             }
             if let Ok(backup) = fs::read(profile.with_file_name("settings.json.bak"))
-                && let Ok(s) = serde_json::from_slice::<Self>(&backup)
+                && let Ok(mut s) = serde_json::from_slice::<Self>(&backup)
                 && s.valid()
             {
+                // The backup may predate the user's last microphone mute.
+                s.audio &= !2;
                 return s;
             }
             return Self {

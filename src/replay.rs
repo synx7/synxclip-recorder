@@ -251,6 +251,14 @@ impl Replay {
         self.trim();
     }
 
+    /// Mixed AAC cannot be separated after encoding. Preserve the video and
+    /// let the next audio track start at its own timestamp.
+    pub(crate) fn discard_audio(&mut self) {
+        while !self.audio.is_empty() {
+            self.used -= self.audio.pop_front();
+        }
+    }
+
     pub fn audio(&mut self, data: &[u8], pts: i64, dur: i64) {
         if data.is_empty()
             || data.len() > self.limit
