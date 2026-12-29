@@ -167,8 +167,18 @@ unsafe extern "system" fn foreground(
         }
     });
 }
-pub struct Listener(u32, Option<thread::JoinHandle<()>>);
+mod single_key;
+const CAPTURE_TARGET: u32 = WM_APP + 1;
+pub struct Listener(u32, Option<thread::JoinHandle<()>>, Option<usize>);
 impl Listener {
+    pub fn capture_target(&mut self, hwnd: usize) {
+        if let Some(target) = &mut self.2
+            && *target != hwnd
+            && unsafe { PostThreadMessageW(self.0, CAPTURE_TARGET, hwnd, 0) } != 0
+        {
+            *target = hwnd;
+        }
+    }
     #[cfg(test)]
     pub fn test_hotkey(&self) {
         // Exercise only our private message queue, never send a real key to the desktop.
@@ -193,7 +203,10 @@ impl Listener {
             );
             let mut active = [String::new(), String::new()];
             for (i, key) in keys.into_iter().enumerate() {
-                if RegisterHotKey(null_mut(), i as i32 + 1, key.mods | MOD_NOREPEAT, key.vk) != 0 {
+                if key.passthrough()
+                    || RegisterHotKey(null_mut(), i as i32 + 1, key.mods | MOD_NOREPEAT, key.vk)
+                        != 0
+                {
                     active[i] = key.label();
                 }
             }
@@ -208,14 +221,29 @@ impl Listener {
             {
                 active[0] = "Ctrl Shift F10".into();
             }
-            let _ = tx.send(Command::Keys(active, !hook.is_null()));
+            let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
             let _ = ready.send(GetCurrentThreadId());
+            let mut single = None;
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                if msg.message == WM_HOTKEY && msg.wParam == 1 {
+                if msg.message == CAPTURE_TARGET && keys[0].passthrough() {
+                    single.take();
+                    if msg.wParam != 0 {
+                        single = single_key::Binding::new(keys[0].vk, msg.wParam);
+                    }
+                    active[0] = if msg.wParam == 0 || single.is_some() {
+                        keys[0].label()
+                    } else {
+                        String::new()
+                    };
+                    let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
+                } else if msg.message == WM_HOTKEY && msg.wParam == 1 && !keys[0].passthrough() {
                     let _ = tx.send(Command::Save);
                 } else if msg.message == WM_HOTKEY && msg.wParam == 2 {
                     let _ = tx.send(Command::Toggle);
                 } else {
+                    if msg.message == WM_INPUT && single.as_mut().is_some_and(|s| s.pressed(&msg)) {
+                        let _ = tx.send(Command::Save);
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -227,7 +255,11 @@ impl Listener {
                 UnhookWinEvent(hook);
             }
         });
-        Self(id.recv().unwrap(), Some(join))
+        Self(
+            id.recv().unwrap(),
+            Some(join),
+            keys[0].passthrough().then_some(0),
+        )
     }
 }
 impl Drop for Listener {

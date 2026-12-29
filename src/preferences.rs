@@ -180,7 +180,68 @@ fn update_keys(s: &mut Model, edit: impl FnOnce(&mut Settings)) {
     s.commit(saved);
 }
 
-pub fn on_key(s: &mut Model, e: &KeyEvent, _: &mut Tx) -> bool {
+fn single_vk(key: &Key, tx: &Tx) -> u32 {
+    use rune::PhysicalKeyCode as P;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+    // Text alone cannot distinguish the number row from the keypad.
+    match tx.physical_key() {
+        Some(
+            k @ (P::Numpad0
+            | P::Numpad1
+            | P::Numpad2
+            | P::Numpad3
+            | P::Numpad4
+            | P::Numpad5
+            | P::Numpad6
+            | P::Numpad7
+            | P::Numpad8
+            | P::Numpad9),
+        ) if matches!(key, Key::Text(_)) => return 96 + (k as u32 - P::Numpad0 as u32),
+        Some(P::NumpadAdd) => return 107,
+        Some(P::NumpadSubtract) => return 109,
+        Some(P::NumpadMultiply) => return 106,
+        Some(P::NumpadDivide) => return 111,
+        Some(P::NumpadDecimal) if matches!(key, Key::Text(_)) => return 110,
+        _ => {}
+    }
+    match key {
+        Key::Function(n @ 1..=24) => 111 + u32::from(*n),
+        Key::Backspace => 8,
+        Key::Tab => 9,
+        Key::Enter => 13,
+        Key::Pause => 19,
+        Key::CapsLock => 20,
+        Key::PageUp => 33,
+        Key::PageDown => 34,
+        Key::End => 35,
+        Key::Home => 36,
+        Key::Left => 37,
+        Key::Up => 38,
+        Key::Right => 39,
+        Key::Down => 40,
+        Key::PrintScreen => 44,
+        Key::Insert => 45,
+        Key::Delete => 46,
+        Key::ContextMenu => 93,
+        Key::NumLock => 144,
+        Key::ScrollLock => 145,
+        Key::Text(t) if t.chars().count() == 1 => {
+            let ch = tx.key_base().unwrap_or_else(|| t.chars().next().unwrap());
+            if ch.is_ascii_alphanumeric() {
+                return ch.to_ascii_uppercase() as u32;
+            }
+            // Resolve punctuation using the current Windows keyboard layout.
+            let Ok(ch) = u16::try_from(ch as u32) else {
+                return 0;
+            };
+            let code = unsafe { VkKeyScanW(ch) };
+            if code == -1 { 0 } else { (code & 255) as u32 }
+        }
+        _ => 0,
+    }
+}
+
+pub fn on_key(s: &mut Model, e: &KeyEvent, tx: &mut Tx) -> bool {
     if s.page != 2 {
         return false;
     }
@@ -192,22 +253,32 @@ pub fn on_key(s: &mut Model, e: &KeyEvent, _: &mut Tx) -> bool {
         return true;
     }
     if let Edit::Key(i) = edit {
+        let single = i == 0 && s.draft.keys[0].single();
         let vk = match &e.key {
-            Key::Function(n) => 111 + u32::from(*n),
+            Key::Modifier { .. } => return true,
+            key if single => single_vk(key, tx),
+            Key::Function(n @ 1..=24) => 111 + u32::from(*n),
             Key::Command(ch) if ch.is_ascii_alphanumeric() => ch.to_ascii_uppercase() as u32,
             Key::Text(t) if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() => {
                 t.as_bytes()[0].to_ascii_uppercase() as u32
             }
-            Key::Modifier { .. } => return true,
             _ => 0,
         };
+        // Shift and the equals key produce "+" on US keyboards. Bind the key
+        // itself so either legend works without requiring a combination.
+        let symbol = single
+            && matches!(&e.key, Key::Text(t) if t.starts_with(|c: char| c.is_ascii_punctuation()));
         let key = Shortcut {
-            mods: e.mods.alt as u32 + 2 * e.mods.ctrl as u32 + 4 * e.mods.shift as u32,
+            mods: e.mods.alt as u32 + 2 * e.mods.ctrl as u32 + 4 * (e.mods.shift && !symbol) as u32,
             vk,
         };
-        if e.mods.logo || !key.valid() || (i == 0 && key.single() != s.draft.keys[0].single()) {
+        if e.mods.logo
+            || !key.valid()
+            || (i == 0 && key.single() != single)
+            || (i == 1 && key.passthrough())
+        {
             s.prefs.key_error = Some(match (i, s.draft.keys[0].single()) {
-                (0, true) => "Use a function key by itself, such as F10.",
+                (0, true) => "Press one key, such as A, 5, = or F10.",
                 (0, false) => "Use a combination such as Alt+F10 or Ctrl+K.",
                 _ => "Use a function key or a combination such as Alt+F9.",
             });
@@ -565,7 +636,7 @@ fn keys(s: &Model) -> El {
         .gap(16.);
         if recording {
             let prompt = match (i, single) {
-                (0, true) => "Press a function key",
+                (0, true) => "Press a key",
                 (0, false) => "Press a key combination",
                 _ => "Press a shortcut",
             };
@@ -606,7 +677,13 @@ fn keys(s: &Model) -> El {
             panel = panel.child(txt(&msg, 14., "#ff604a").absolute(x, y + 76.));
         } else {
             let hint = match (i, single) {
-                (0, true) => "Click to choose a function key (F1–F24).",
+                (0, true) if s.draft.keys[0].passthrough() && s.draft.desktop => {
+                    "Also saves while typing during desktop replay."
+                }
+                (0, true) if s.draft.keys[0].passthrough() => {
+                    "Works in the active game, including game chat."
+                }
+                (0, true) => "Click to choose a letter, number, symbol or function key.",
                 (0, false) => "Click to change the combination. Default is Alt+F10.",
                 _ => "Click to change the shortcut.",
             };
@@ -1061,11 +1138,29 @@ mod tests {
             click(&mut rt, "Save replay");
             let mut alt = KeyEvent::from(Key::Function(9));
             alt.mods.alt = true;
-            for invalid in [alt.clone(), KeyEvent::from(Key::Text("a".into()))] {
+            for invalid in [alt.clone(), KeyEvent::from(Key::Function(0))] {
                 assert!(on_key(&mut rt.state, &invalid, &mut Tx::default()));
                 assert!(rt.state.prefs.key_error.is_some());
             }
             assert!(rx.try_recv().is_err());
+            for ch in ["a", "s", "d", "7", "=", "+", "-", " "] {
+                let mut event = KeyEvent::from(Key::Text(ch.into()));
+                event.mods.shift = ch == "+";
+                assert!(on_key(&mut rt.state, &event, &mut Tx::default()));
+                let key = Settings::load().keys[0];
+                assert_eq!(key, rt.state.applied.keys[0]);
+                assert!(
+                    key.passthrough() && rt.state.prefs.edit.is_none(),
+                    "{ch} {key:?}"
+                );
+                if ch == "a" {
+                    assert_eq!(key.label(), "A");
+                }
+                click(&mut rt, "Key combination");
+                click(&mut rt, "Single key");
+                assert_eq!(Settings::load().keys[0], key);
+                click(&mut rt, "Save replay");
+            }
             assert!(on_key(
                 &mut rt.state,
                 &Key::Function(6).into(),

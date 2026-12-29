@@ -37,6 +37,43 @@ using Packet = void (*)(void*, const uint8_t*, size_t, int64_t, int64_t, int, in
 using Preview = int (*)(void*, const uint8_t*, unsigned);
 using Status = void (*)(void*, const char*);
 constexpr int64_t second = 10'000'000;
+// Use absolute QPC deadlines. Rounding each interval separately would drift
+// against WASAPI, and using frame arrival times would put jitter in the MP4.
+struct FrameClock {
+    int64_t start;
+    int fps;
+    int64_t index = 0;
+    constexpr int64_t at(int64_t i) const {
+        return start + (i * second + fps / 2) / fps;
+    }
+    constexpr int64_t due() const { return at(index); }
+    constexpr int64_t duration() const { return at(index + 1) - due(); }
+    constexpr void advance(int64_t now, bool paused) {
+        ++index;
+        // Allow one late tick immediately. Skip long stalls without a burst
+        // or compressing elapsed time. Hidden windows need at most 10 polls/s.
+        if (paused || now >= at(index + 1)) {
+            const auto elapsed = now - start + (paused ? second / 10 : 0);
+            index = std::max(index, (elapsed * fps + (paused ? second - 1 : 0)) / second);
+        }
+    }
+};
+static_assert([] {
+    FrameClock c{1234, 60};
+    for (int i = 0; i < 60; ++i) {
+        const auto end = c.due() + c.duration();
+        c.advance(c.due() + 5000, false); // 0.5 ms of work must not accumulate.
+        if (c.due() != end) return false;
+    }
+    if (c.due() != c.start + second) return false;
+    c.advance(c.at(61) + 10, false);
+    if (c.index != 61) return false;
+    c.advance(c.at(120), false);
+    if (c.index != 120) return false;
+    c.advance(c.due(), true);
+    return c.index == 126;
+}());
+
 int64_t clock100() {
     static const LONGLONG freq = []() {
         LARGE_INTEGER f;
@@ -99,7 +136,7 @@ struct Session {
     com_ptr<ICodecAPI> codec;
     com_ptr<IMFSample> previous;
     unsigned credits = 0;
-    int64_t origin = 0, last = 0, last_request = 0, last_output = -1, last_idr = 0;
+    int64_t origin = 0, last = 0, last_image = 0, last_request = 0, last_output = -1, last_idr = 0;
     bool drained = false, force_next_image = true;
     MFT_OUTPUT_STREAM_INFO info{};
     std::vector<uint8_t> sps, pps, augmented;
@@ -187,9 +224,12 @@ struct Session {
                     std::fprintf(stderr, "Windows borderless capture permission unavailable.\n");
                 }
             }
-            // Older Windows builds lack this control. The local scheduler still caps FPS.
+            // Leave room for early arrivals. Two independent 60 Hz limits
+            // otherwise reject frames that arrive just under 16.67 ms apart.
+            // The pool stays at two surfaces and only the output clock encodes.
             try {
-                capture.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{second / fps});
+                const int capture_limit = packet ? std::min(240, fps * 2) : fps;
+                capture.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{second / capture_limit});
             } catch (winrt::hresult_error const&) {
             }
         } else {
@@ -580,24 +620,22 @@ struct Session {
         return target;
     }
 
-    void submit(int64_t now, bool minimized) {
+    void submit(int64_t now, bool minimized, int64_t duration) {
         stage = "obtaining capture frame";
         Direct3D11CaptureFrame frame{nullptr};
         com_ptr<ID3D11Texture2D> bgra;
         if (window && !minimized) {
-            // Drop old frames on overload. No CPU readback or growing work queue.
+            // A late capture followed by an early one can put two valid images
+            // in the pool. Leave the second for the next tick unless behind.
             frame = pool.TryGetNextFrame();
             if (frame) {
-                auto newer = pool.TryGetNextFrame();
-                if (newer) {
-                    frame.Close();
-                    frame = std::move(newer);
+                if (!packet || now - frame.SystemRelativeTime().count() > duration * 3 / 2) {
+                    auto newer = pool.TryGetNextFrame();
+                    if (newer) {
+                        frame.Close();
+                        frame = std::move(newer);
+                    }
                 }
-                // WGC and WASAPI both use the system performance counter. Ignore
-                // stale queued frames after restoring a minimized window.
-                const int64_t stamp = frame.SystemRelativeTime().count();
-                if (stamp > last && stamp >= now - second / 10 && stamp <= now)
-                    now = stamp;
                 auto size = frame.ContentSize();
                 if (size.Width < 2 || size.Height < 2) {
                     frame.Close();
@@ -634,9 +672,10 @@ struct Session {
             if (monitor_failed) winrt::throw_hresult(E_FAIL);
             return;
         }
-        // Keep audio and video on the same timeline, using only two refreshes
-        // per second if the game stops producing new images.
-        if (!bgra && (!previous || now - last < second / 2))
+        // Bridge short capture gaps on the GPU. Keep the low-power 2 Hz
+        // refresh for minimized windows and sources that stop updating.
+        const bool idle = minimized || now - last_image > second / 10;
+        if (!bgra && (!previous || (idle && now - last < second / 2)))
             return;
         stage = "obtaining NV12 sample";
         com_ptr<IMFSample> sample;
@@ -651,6 +690,7 @@ struct Session {
         if (bgra) {
             stage = "converting game texture to NV12";
             convert(bgra.get(), dst.get());
+            last_image = now;
             if (frame)
                 frame.Close();
         } else
@@ -668,7 +708,7 @@ struct Session {
         }
         stage = "submitting NV12 frame";
         check_hresult(sample->SetSampleTime(now - origin));
-        check_hresult(sample->SetSampleDuration(second / fps));
+        check_hresult(sample->SetSampleDuration(duration));
         check_hresult(encoder->ProcessInput(0, sample.get(), 0));
         previous = sample;
         last = now;
@@ -693,7 +733,7 @@ struct Session {
                     Sleep(100);
                     continue;
                 }
-                submit(clock100(), false);
+                submit(clock100(), false, 0);
                 const auto remaining = next_preview - clock100();
                 const auto wait_ms = remaining > 0 ? (remaining + 9999) / 10000 : 1000 / fps;
                 for (int left = int(wait_ms); left > 0 && !stop(ctx); left -= 25)
@@ -713,7 +753,8 @@ struct Session {
             winrt::throw_last_error();
         status(ctx, desktop() ? "Capturing primary display with hardware H.264"
                               : window ? "Capturing window with hardware H.264" : "Synthetic hardware H.264 test");
-        int64_t next = clock100(), waiting = next, visible_since = next;
+        FrameClock clock{clock100(), fps};
+        int64_t waiting = clock.start, visible_since = clock.start;
         bool paused = false;
         while (!stop(ctx)) {
             if (border_request) apply_border_request();
@@ -732,7 +773,7 @@ struct Session {
             pump();
             if (credits) {
                 try {
-                    submit(now, paused);
+                    submit(clock.due(), paused, clock.duration());
                 } catch (winrt::hresult_error const&) {
                     if (closed())
                         break;
@@ -749,13 +790,12 @@ struct Session {
                 stage = "waiting for hardware encoder input request";
                 winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
             }
-            int64_t step = paused ? second / 10 : second / fps;
-            next += step;
             auto after = clock100();
-            if (after >= next)
-                next += ((after - next) / step + 1) * step;
+            clock.advance(after, paused);
+            if (clock.due() <= after)
+                continue;
             LARGE_INTEGER due;
-            due.QuadPart = after - next;
+            due.QuadPart = after - clock.due();
             if (!SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE))
                 winrt::throw_last_error();
             if (WaitForSingleObject(timer.get(), INFINITE) == WAIT_FAILED)

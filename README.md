@@ -1,6 +1,6 @@
 # synxclip
 
-**72% less CPU time and 58% less RAM than OBS Replay Buffer** in our [1080p benchmark](docs/benchmark.md).
+**62% less CPU time and 56% less RAM than OBS Replay Buffer** in our [1080p benchmark](docs/benchmark.md). Both saved **60 FPS**.
 
 Press **Alt+F10** to save the last 30 seconds of gameplay. Watch and trim your clips in Moments.
 
@@ -15,6 +15,6 @@ Press **Alt+F10** to save the last 30 seconds of gameplay. Watch and trim your c
 
 ## synxclip vs. OBS Replay Buffer
 
-![1080p replay buffering used 116.1 vs 278.0 MiB of RAM and 21.1 vs 75.7 ms of CPU time per second. Median saved frame rates were 55.9 vs 60.0 fps.](docs/replay-buffer.svg)
+![1080p replay buffering used 121.9 vs 278.8 MiB of RAM and 27.3 vs 71.1 ms of CPU time per second. Both saved 60 FPS in all three runs.](docs/replay-buffer.svg)
 
 [All six runs and test settings](docs/benchmark.md) · [Release notes](https://github.com/synx7/synxclip-recorder/releases/latest)

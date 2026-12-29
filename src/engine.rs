@@ -414,6 +414,9 @@ fn run_in(
                 armed = None;
             }
         }
+        if let Some(listener) = events.as_mut() {
+            listener.capture_target(session.as_ref().map_or(0, |s| s.hwnd));
+        }
         let visible = ui.is_visible() && ui.is_minimized() != Some(true);
         let preview_visible = visible && demand.preview;
         let rate = if demand.timeline { 30 } else { 2 };

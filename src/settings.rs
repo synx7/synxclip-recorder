@@ -38,7 +38,16 @@ impl Shortcut {
     pub fn single(self) -> bool {
         self.mods == 0
     }
+    // Ordinary keys must reach the game. Only the save action can use them
+    // without modifiers, and they must never go through RegisterHotKey.
+    pub fn passthrough(self) -> bool {
+        self.single() && !(112..=135).contains(&self.vk)
+    }
     pub fn valid(self) -> bool {
+        if self.passthrough() {
+            return matches!(self.vk, 8 | 9 | 13 | 19 | 20 | 32..=40 | 44..=46
+                | 48..=57 | 65..=90 | 93 | 96..=111 | 144 | 145 | 186..=192 | 219..=223 | 226);
+        }
         self.mods <= 7
             && ((112..=135).contains(&self.vk)
                 || (self.mods & 3 != 0
@@ -51,11 +60,52 @@ impl Shortcut {
                 keys.push_str(name);
             }
         }
-        if self.vk >= 112 {
-            keys.push_str(&format!("F{}", self.vk - 111))
-        } else {
-            keys.push(char::from_u32(self.vk).unwrap_or('?'))
-        }
+        let name = match self.vk {
+            8 => "Backspace",
+            9 => "Tab",
+            13 => "Enter",
+            19 => "Pause",
+            20 => "CapsLock",
+            32 => "Space",
+            33 => "PgUp",
+            34 => "PgDn",
+            35 => "End",
+            36 => "Home",
+            37 => "Left",
+            38 => "Up",
+            39 => "Right",
+            40 => "Down",
+            44 => "PrtSc",
+            45 => "Insert",
+            46 => "Delete",
+            93 => "Menu",
+            96..=105 => return format!("Num{}", self.vk - 96),
+            106 => "Num*",
+            107 => "Num+",
+            108 => "Num,",
+            109 => "Num-",
+            110 => "Num.",
+            111 => "Num/",
+            112..=135 => return format!("{keys}F{}", self.vk - 111),
+            144 => "NumLock",
+            145 => "ScrollLock",
+            186..=192 | 219..=223 | 226 => {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    MAPVK_VK_TO_CHAR, MapVirtualKeyW,
+                };
+                let ch = unsafe { MapVirtualKeyW(self.vk, MAPVK_VK_TO_CHAR) } & 0xffff;
+                return match char::from_u32(ch) {
+                    Some('=') => "=/+".into(),
+                    Some(c) if !c.is_control() => c.to_string(),
+                    _ => format!("VK{}", self.vk),
+                };
+            }
+            _ => {
+                keys.push(char::from_u32(self.vk).unwrap_or('?'));
+                return keys;
+            }
+        };
+        keys.push_str(name);
         keys
     }
 }
@@ -253,6 +303,7 @@ impl Settings {
             && self.gains.iter().all(|v| (-60..=6).contains(v))
             && self.folder.as_ref().is_none_or(|f| f.is_absolute())
             && self.keys.iter().all(|k| k.valid())
+            && !self.keys[1].passthrough()
             && self.keys[0] != self.keys[1]
             && (!(self.auto || self.on_launch) || (self.game.is_absolute() && !self.desktop))
     }
@@ -397,7 +448,7 @@ mod tests {
         s.keys[1] = shortcuts()[0];
         s.select_save_mode(false);
         assert_eq!(s.keys[0].label(), "Alt F8");
-        s.alternate_save_key = Some(Shortcut { mods: 0, vk: 65 });
+        s.alternate_save_key = Some(Shortcut { mods: 0, vk: 0 });
         s.select_save_mode(true);
         assert_eq!(s.keys[0].label(), "F10");
         assert!(s.valid());

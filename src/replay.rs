@@ -728,6 +728,30 @@ mod tests {
     }
 
     #[test]
+    fn paced_video_keeps_exact_frame_intervals_after_keyframe_trim() {
+        let mut r = Replay::new(30, 1 << 20);
+        // The native clock is in 100 ns units. Start on a non-zero phase,
+        // then roll past a full buffer and remap to the MP4 video timescale.
+        let stamp = |i: i64| (i * SECOND + 30) / 60;
+        for i in 1..=1920 {
+            let key = i % 120 == 1;
+            r.video(
+                if key { KEY } else { DELTA },
+                stamp(i),
+                stamp(i + 1) - stamp(i),
+                key,
+                1920,
+                1080,
+            );
+        }
+        let saved = r.snapshot().unwrap();
+        assert_eq!(saved.video[0].pts, stamp(121));
+        let track = Track::new(&saved.video, VIDEO_HZ, saved.video[0].pts).unwrap();
+        assert_eq!(track.runs, [(1800, VIDEO_HZ / 60)]);
+        assert_eq!(track.duration, 30 * VIDEO_HZ);
+    }
+
+    #[test]
     fn timestamps_and_variable_frame_duration() {
         let mut r = Replay::new(30, 256);
         push(&mut r, 0, true);
