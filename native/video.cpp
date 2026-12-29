@@ -256,7 +256,12 @@ struct Session {
         auto& m = monitor;
         if (!m.pending && now < next_preview) return;
         const int rate = preview(ctx, nullptr, 0);
-        if (rate <= 0) {
+        if (rate < 0) {
+            // UI still owns the preceding update. Keep surfaces warm and skip this blit.
+            next_preview = now + second / 60;
+            return;
+        }
+        if (rate == 0) {
             m = {};
             next_preview = now + second / 4;
             return;

@@ -266,20 +266,28 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), void* ctx, Stop 
         stage = "AAC encoder";
         Encoder encoder(ctx, packet);
         std::unique_ptr<Input> system, mic;
-        if (source > 0 && (source & 1)) {
-            stage = "system audio";
-            system = std::make_unique<Input>();
-            system->open(false);
-        }
-        if (source > 0 && (source & 2)) {
-            stage = "microphone";
-            mic = std::make_unique<Input>();
-            mic->open(true);
-        }
-        stage = "audio start";
         const int64_t origin = now();
-        if (system) check(system->client->Start());
-        if (mic) check(mic->client->Start());
+        int64_t system_retry = 0, mic_retry = 0;
+        int missing = -1;
+        // A disappearing endpoint must not tear down the other input, AAC
+        // clock or video ring. Mix silence only for the missing endpoint.
+        auto update = [&](std::unique_ptr<Input>& input, bool microphone,
+                          int64_t& retry, int64_t time, int64_t pos) {
+            if (time < retry) return;
+            try {
+                if (!input) {
+                    input = std::make_unique<Input>();
+                    input->open(microphone);
+                    check(input->client->Start());
+                }
+                input->read(origin, pos);
+            } catch (HRESULT) {
+                input.reset();
+                retry = time + 2 * second;
+            }
+        };
+        if (source > 0 && (source & 1)) update(system, false, system_retry, origin, 0);
+        if (source > 0 && (source & 2)) update(mic, true, mic_retry, origin, 0);
         int64_t pos = 0;
         for (;;) {
             const bool done = stop(ctx) != 0;
@@ -297,8 +305,17 @@ extern "C" int clip_audio(int source, uint64_t (*gains)(void*), void* ctx, Stop 
                 if (system) system->samples.fill({});
                 if (mic) mic->samples.fill({});
             }
-            if (system) system->read(origin, pos);
-            if (mic) mic->read(origin, pos);
+            if (source > 0 && !done) {
+                if (source & 1) update(system, false, system_retry, time, pos);
+                if (source & 2) update(mic, true, mic_retry, time, pos);
+                const int next = source & ((system ? 0 : 1) | (mic ? 0 : 2));
+                if (missing != next && status) {
+                    missing = next;
+                    status(ctx, next == 3 ? "Audio devices unavailable. Retrying both inputs." :
+                                next == 2 ? "Microphone unavailable. Retrying." :
+                                next == 1 ? "System audio unavailable. Retrying." : "");
+                }
+            }
             stage = "AAC encoding";
             for (; pos + block <= until; pos += block) {
                 Pcm pcm;

@@ -30,7 +30,7 @@ fn regular(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
-fn digest(path: &Path) -> io::Result<String> {
+pub(super) fn digest(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0; 65536];

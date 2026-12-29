@@ -491,7 +491,7 @@ fn audio(s: &Model) -> El {
 }
 fn keys(s: &Model) -> El {
     let mut panel = el();
-    for (i, title) in ["Save last minute", "Start or stop recording"]
+    for (i, title) in ["Save replay", "Start or stop recording"]
         .into_iter()
         .enumerate()
     {
@@ -601,15 +601,17 @@ fn storage(s: &Model) -> El {
     if let Some((free, total)) = s.prefs.space {
         let drive = path.split('\\').next().unwrap_or_default();
         let used = total.saturating_sub(free);
-        let clips = s.library.bytes().min(used);
+        let backups = s.library.backups();
+        let clips = s.library.bytes().saturating_add(backups).min(used);
         let len = |v: u64| TRACK * (v as f64 / total as f64) as f32;
-        let size = if clips < 1048576 {
-            format!("{} KB", clips / 1024)
-        } else if clips < 1073741824 {
-            format!("{} MB", clips / 1048576)
-        } else {
-            gb(clips)
+        let amount = |n: u64| match n {
+            0 => "0 B".to_string(),
+            1..=1023 => format!("{n} B"),
+            1024..=1048575 => format!("{} KB", n / 1024),
+            1048576..=1073741823 => format!("{} MB", n / 1048576),
+            _ => format!("{:.1} GB", n as f64 / 1073741824.),
         };
+        let size = amount(s.library.bytes());
         panel = panel
             .child(
                 row()
@@ -626,8 +628,12 @@ fn storage(s: &Model) -> El {
                 row()
                     .absolute(0., 120.)
                     .w(TRACK)
-                    .child(txt("synxclip", 12., WHITE))
-                    .child(txt(&format!("  {size}"), 12., GREY).w(125.))
+                    .child(txt(
+                        &format!("Clips {size}   Backups {}", amount(backups)),
+                        12.,
+                        WHITE,
+                    ))
+                    .child(el().grow(1.))
                     .child(txt(
                         &format!("Other files  {}", gb(used - clips)),
                         12.,

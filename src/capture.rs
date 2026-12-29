@@ -42,10 +42,12 @@ struct Context {
     stop: AtomicBool,
     replay: Mutex<Replay>,
     note: Mutex<String>,
+    audio_warning: Mutex<String>,
     frames: AtomicU64,
     audio: AtomicU64,
     gains: AtomicU64,
     preview_fps: AtomicU8,
+    preview_busy: OnceLock<Arc<AtomicBool>>,
     preview_ready: OnceLock<Box<dyn Fn() + Send + Sync>>,
     preview: Mutex<Option<Vec<u8>>>,
 }
@@ -62,6 +64,30 @@ extern "C" fn status(ctx: *mut c_void, msg: *const c_char) {
     eprintln!("{msg}");
     *c.note.lock().unwrap() = msg;
 }
+extern "C" fn audio_status(ctx: *mut c_void, msg: *const c_char) {
+    let c = unsafe { &*ctx.cast::<Context>() };
+    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+    *c.audio_warning.lock().unwrap() = msg.into_owned();
+}
+
+// Retry only the selected source. Stop remains owned by video and the user's controls.
+fn run_audio(stop: &AtomicBool, mut attempt: impl FnMut() -> i32) -> i32 {
+    let mut delay = 1;
+    while !stop.load(Ordering::Acquire) {
+        if attempt() == 0 {
+            break;
+        }
+        for _ in 0..delay * 10 {
+            if stop.load(Ordering::Acquire) {
+                return 0;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        delay = (delay * 2).min(8);
+    }
+    0
+}
+
 // A null pointer queries demand. Copy only the small mapped surface, never
 // the game frame. One slot bounds memory even when the UI is slow.
 extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
@@ -69,6 +95,13 @@ extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
     let fps = c.preview_fps.load(Ordering::Relaxed);
     if fps == 0 {
         return 0;
+    }
+    if ptr.is_null()
+        && c.preview_busy
+            .get()
+            .is_some_and(|busy| busy.load(Ordering::Acquire))
+    {
+        return -1;
     }
     if !ptr.is_null()
         && pitch >= 640 * 4
@@ -184,10 +217,12 @@ impl Session {
             stop: AtomicBool::new(false),
             replay: Mutex::new(Replay::new(s.seconds, s.cap())),
             note: Mutex::new(String::new()),
+            audio_warning: Mutex::new(String::new()),
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
             gains: AtomicU64::new(levels(s.gains)),
             preview_fps: AtomicU8::new(0),
+            preview_busy: OnceLock::new(),
             preview_ready: OnceLock::new(),
             preview: Mutex::new(None),
         });
@@ -225,20 +260,16 @@ impl Session {
         if source != 0 {
             let c = ctx.clone();
             threads.push(thread::spawn(move || {
-                let code = unsafe {
+                run_audio(&c.stop, || unsafe {
                     clip_audio(
                         source,
                         gains,
                         Arc::as_ptr(&c).cast_mut().cast(),
                         stopping,
                         audio,
-                        status,
+                        audio_status,
                     )
-                };
-                if code != 0 {
-                    c.stop.store(true, Ordering::Release);
-                }
-                code
+                })
             }));
         }
         Self { ctx, hwnd, threads }
@@ -246,10 +277,19 @@ impl Session {
     pub fn finished(&self) -> bool {
         self.ctx.stop.load(Ordering::Acquire)
     }
+    pub fn audio_warning(&self) -> String {
+        self.ctx.audio_warning.lock().unwrap().clone()
+    }
     pub fn note(&self) -> String {
         self.ctx.note.lock().unwrap().clone()
     }
-    pub fn configure_preview(&self, fps: u8, ready: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
+    pub fn configure_preview(
+        &self,
+        fps: u8,
+        busy: &Arc<AtomicBool>,
+        ready: impl FnOnce() -> Box<dyn Fn() + Send + Sync>,
+    ) {
+        self.ctx.preview_busy.get_or_init(|| busy.clone());
         self.ctx.preview_ready.get_or_init(ready);
         self.ctx.preview_fps.store(fps, Ordering::Relaxed);
         if fps == 0 {
@@ -354,11 +394,14 @@ fn live_previews_are_opt_in_and_stop() {
     thread::sleep(Duration::from_millis(650));
     assert!(s.take_preview(true).is_none());
     let (tx, rx) = std::sync::mpsc::channel();
-    s.configure_preview(30, || {
+    let busy = Arc::new(AtomicBool::new(true));
+    s.configure_preview(30, &busy, || {
         Box::new(move || {
             let _ = tx.send(());
         })
     });
+    assert!(rx.recv_timeout(Duration::from_millis(330)).is_err());
+    busy.store(false, Ordering::Release);
     let mut frames = vec![];
     let start = Instant::now();
     while frames.len() < 12 && start.elapsed() < Duration::from_secs(4) {
@@ -372,9 +415,26 @@ fn live_previews_are_opt_in_and_stop() {
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(frames[0].len(), 640 * 360 * 4);
     assert_ne!(&frames[0][..4], &frames[1][..4]);
-    s.configure_preview(0, || unreachable!());
+    s.configure_preview(0, &busy, || unreachable!());
     thread::sleep(Duration::from_millis(700));
     assert!(s.take_preview(true).is_none());
     assert!(s.stop());
     assert!(s.stats().0 > 1.);
+}
+
+#[test]
+fn failed_audio_retries_without_ending_the_video_session() {
+    let stop = AtomicBool::new(false);
+    let mut attempts = 0;
+    run_audio(&stop, || {
+        attempts += 1;
+        if attempts == 1 { -1 } else { 0 }
+    });
+    assert_eq!(attempts, 2);
+    assert!(!stop.load(Ordering::Acquire));
+    run_audio(&stop, || {
+        stop.store(true, Ordering::Release);
+        -1
+    });
+    assert!(stop.load(Ordering::Acquire));
 }

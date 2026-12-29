@@ -1,4 +1,4 @@
-//! GitHub is the release authority. Never follow URLs supplied in release metadata,
+//! Only install builds signed with the embedded release key. Never follow URLs supplied in release metadata,
 //! pass secrets on the command line, or run the downloaded program here.
 mod http;
 mod install;
@@ -88,6 +88,14 @@ fn version(text: &str) -> Option<Version> {
     parts.next().is_none().then_some(result)
 }
 impl Release {
+    fn signature(&self) -> Result<u64> {
+        let mut files = self.assets.iter().filter(|a| a.name == "synxclip.exe.sig");
+        let s = files.next().ok_or(INVALID)?;
+        if files.next().is_some() || s.id == 0 || s.state != "uploaded" || s.size != 384 {
+            return Err(INVALID);
+        }
+        Ok(s.id)
+    }
     fn newer(&self, current: Version) -> Result<Option<(Version, &Asset, &str)>> {
         if self.draft || self.prerelease {
             return Ok(None);
@@ -120,6 +128,35 @@ impl Release {
     }
 }
 
+fn authenticate(hash: &str, signature: &[u8]) -> Result<()> {
+    const KEY: &[u8] = include_bytes!("../assets/release-public.blob");
+    unsafe extern "C" {
+        fn verify_release(key: *const u8, size: u32, digest: *const u8, sig: *const u8) -> i32;
+    }
+    let sig: &[u8; 384] = signature.try_into().map_err(|_| INVALID)?;
+    if hash.len() != 64 || !hash.is_ascii() {
+        return Err(INVALID);
+    }
+    let mut digest = [0; 32];
+    for (i, b) in digest.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).map_err(|_| INVALID)?;
+    }
+    // CNG reads a fixed SHA-256 digest and one RSA-3072 signature synchronously.
+    if unsafe {
+        verify_release(
+            KEY.as_ptr(),
+            KEY.len() as u32,
+            digest.as_ptr(),
+            sig.as_ptr(),
+        )
+    } == 1
+    {
+        Ok(())
+    } else {
+        Err("Update signature rejected. Your installed version is unchanged.")
+    }
+}
+
 fn check(cancelled: &dyn Fn() -> bool, report: &dyn Fn(Status)) -> Result<Status> {
     let bytes = api(None, 1024 * 1024, Vec::new(), cancelled)?;
     let release: Release = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
@@ -132,6 +169,9 @@ fn check(cancelled: &dyn Fn() -> bool, report: &dyn Fn(Status)) -> Result<Status
         return Err("The app on disk changed. Relaunch synxclip before updating.");
     }
     report(Status::Downloading(release.tag_name.clone()));
+    let signature = api(Some(release.signature()?), 384, Vec::new(), cancelled)?;
+    authenticate(hash, &signature)?;
+    // Stage::verify binds the authenticated digest to the actual downloaded bytes.
     let (stage, file) = install::Stage::new(&exe)?;
     api(Some(asset.id), asset.size, file, cancelled)?
         .sync_all()
@@ -243,7 +283,7 @@ impl Scheduler {
                 report(Status::Checking);
                 let result = fetch(&cancelled, &report).unwrap_or_else(Status::Failed);
                 delay = if matches!(result, Status::Failed(_)) {
-                    Duration::from_secs(3600)
+                    http::cooldown().unwrap_or(Duration::from_secs(3600))
                 } else {
                     INTERVAL
                 };

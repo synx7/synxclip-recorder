@@ -91,12 +91,17 @@ fn main() {
         }
     };
     let (tx, rx) = mpsc::channel();
+    let mut discover_later = false;
     let cfg = if test {
         Settings::default()
     } else {
         let mut cfg = Settings::load();
-        let installed = catalog::scan(None);
-        cfg.include_detected(installed.iter().map(|g| &g.path));
+        // Saved automatic targets can start without waiting for launcher drives.
+        discover_later = cfg.auto && !cfg.desktop && cfg.game.is_absolute();
+        if !discover_later {
+            let installed = catalog::scan(None);
+            cfg.include_detected(installed.iter().map(|g| &g.path));
+        }
         cfg
     };
     let mut spec = AppSpec::without_init("synxclip", (1280., 800.), ui::view);
@@ -224,7 +229,7 @@ fn main() {
         let tx = tx.clone();
         let tray = tray.ok();
         thread::spawn(move || {
-            engine::run(handle, rx, tx, cfg, |state| {
+            engine::run(handle, rx, tx, cfg, discover_later, |state| {
                 if let Some(tray) = &tray {
                     state.update_tray(tray);
                 }
@@ -232,6 +237,7 @@ fn main() {
         })
     };
     app.run();
+    library::shutdown();
     drop(updates);
     let _ = tx.send(Command::Quit);
     let _ = worker.join();

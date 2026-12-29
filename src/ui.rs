@@ -175,7 +175,11 @@ impl Model {
             self.recent
                 .sample(std::time::Instant::now(), self.applied.seconds, &rgba);
         }
-        self.live = Some(rune::Pixels::from_rgba(640, 360, rgba));
+        if let Some(live) = &self.live {
+            live.set(640, 360, rgba);
+        } else {
+            self.live = Some(rune::Pixels::from_rgba(640, 360, rgba));
+        }
     }
     pub fn receive(&mut self, status: Status) {
         if status.active && !self.status.active && self.applied.audio & 1 != 0 {
@@ -436,7 +440,7 @@ pub fn timeline(s: &Model, w: f32) -> El {
         (s.status.seconds / length as f64).clamp(0., 1.) as f32
     };
     let note = if s.status.active {
-        format!("Save last {:.0} seconds", s.status.seconds)
+        format!("Save up to {length} seconds")
     } else if s.status.waiting {
         "Replay starts when a game opens".into()
     } else {
@@ -510,7 +514,7 @@ fn moments(s: &Model, w: f32, h: f32) -> El {
         }
     } else if !s.status.key.is_empty() {
         format!(
-            "Press {} in a game to save the last {} seconds",
+            "Press {} in a game to save up to {} seconds",
             s.status.key, s.applied.seconds
         )
     } else {
@@ -550,9 +554,9 @@ pub fn live_image(s: &Model, w: f32) -> El {
         "Waiting for game preview".into()
     } else if active && s.status.height > 0 {
         format!(
-            "Replay  \u{b7}  last {}:{:02}  \u{b7}  {}p {}",
-            length / 60,
-            length % 60,
+            "Replay  \u{b7}  buffered {}:{:02}  \u{b7}  {}p {}",
+            s.status.seconds as u32 / 60,
+            s.status.seconds as u32 % 60,
             s.status.height,
             s.applied.fps
         )
@@ -562,7 +566,7 @@ pub fn live_image(s: &Model, w: f32) -> El {
         "Live preview  \u{b7}  Replay off".into()
     };
     let label = if active {
-        format!("Save last {length} seconds")
+        format!("Save up to {length} seconds")
     } else {
         "Start replay".into()
     };
@@ -893,6 +897,8 @@ pub fn view(s: &Model, cx: &mut Cx<Model>) -> El {
         &s.status.note
     } else if s.status.result.starts_with("Save failed") || s.status.saving {
         &s.status.result
+    } else if !s.status.audio_warning.is_empty() {
+        &s.status.audio_warning
     } else if let Some((text, _)) = &s.toast {
         text
     } else {

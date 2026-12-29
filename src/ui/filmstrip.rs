@@ -16,6 +16,7 @@ pub(super) const PRESS: rune::Curve =
 pub(super) struct Filmstrip {
     tiles: VecDeque<(Instant, Pixels)>,
     last_tick: Option<Instant>,
+    last_frame: Option<Instant>,
     pub reduce_motion: Cell<bool>,
 }
 
@@ -66,8 +67,10 @@ impl Filmstrip {
     pub fn clear(&mut self) {
         self.tiles.clear();
         self.last_tick = None;
+        self.last_frame = None;
     }
     pub fn sample(&mut self, now: Instant, seconds: u32, rgba: &[u8]) {
+        self.last_frame = Some(now);
         let start = match self.tiles.back() {
             None => now,
             Some((last, _)) => {
@@ -84,7 +87,11 @@ impl Filmstrip {
         }
     }
     pub fn tick(&mut self, tx: &mut Tx) -> bool {
-        if self.tiles.is_empty() || self.reduce_motion.get() {
+        if self
+            .last_frame
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            || self.reduce_motion.get()
+        {
             return false;
         }
         let now = Instant::now();
@@ -100,7 +107,10 @@ impl Filmstrip {
     }
     pub fn view(&self, track: f32, seconds: u32) -> El {
         let mut strip = el().absolute(0., 4.).size(track, 40.).clip_rounded(6.);
-        let now = Instant::now();
+        let Some(last) = self.last_frame else {
+            return strip;
+        };
+        let now = Instant::now().min(last + Duration::from_millis(500));
         let width = track / TILES as f32;
         for (start, px) in &self.tiles {
             let x = left(

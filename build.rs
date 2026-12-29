@@ -22,11 +22,13 @@ fn main() {
         .flag("/utf-8")
         .files([
             "native/video.cpp",
+            "native/signature.cpp",
             "native/audio.cpp",
             "native/preferences.cpp",
         ])
         .compile("capture");
     for lib in [
+        "bcrypt",
         "windowsapp",
         "windowscodecs",
         "d3d11",

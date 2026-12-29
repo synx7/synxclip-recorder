@@ -143,7 +143,12 @@ fn github_upgrade_of_running_copy() {
     fs::copy(&old, &peer).unwrap();
     let r: Release =
         serde_json::from_slice(&api(None, 1024 * 1024, Vec::new(), &|| false).unwrap()).unwrap();
-    let (next, asset, hash) = r.newer(current).unwrap().unwrap();
+    let (next, asset, hash) = r
+        .newer(current)
+        .unwrap()
+        .expect("release still propagating");
+    let sig = api(Some(r.signature().unwrap()), 384, Vec::new(), &|| false).unwrap();
+    authenticate(hash, &sig).unwrap();
     let (stage, file) = install::Stage::new(&exe).unwrap();
     api(Some(asset.id), asset.size, file, &|| false)
         .unwrap()
@@ -183,4 +188,88 @@ fn public_download_respects_cancellation_before_network_access() {
         api(None, 1024, Vec::new(), &|| true).unwrap_err(),
         CANCELLED
     );
+}
+
+#[test]
+fn rejects_missing_or_invalid_signatures() {
+    let mut r = release();
+    assert!(r.signature().is_err());
+    r.assets[0].name = "synxclip.exe.sig".into();
+    assert!(r.signature().is_err());
+    r.assets[0].size = 384;
+    assert_eq!(r.signature(), Ok(1));
+    for size in [0, 383, 384, 385] {
+        assert!(authenticate(&"a".repeat(64), &vec![0; size]).is_err());
+    }
+}
+#[test]
+#[ignore = "requires SYNXCLIP_SIGNED_EXE and adjacent .sig"]
+fn signed_build_and_tampering() {
+    use sha2::{Digest, Sha256};
+    let path = PathBuf::from(env::var_os("SYNXCLIP_SIGNED_EXE").unwrap());
+    assert_eq!(install::identity(&path), version(env!("CARGO_PKG_VERSION")));
+    let mut data = fs::read(&path).unwrap();
+    let mut sig = fs::read(path.with_extension("exe.sig")).unwrap();
+    let hash = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    authenticate(&hash, &sig).unwrap();
+    data[100] ^= 1;
+    assert!(
+        authenticate(
+            &Sha256::digest(&data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            &sig
+        )
+        .is_err()
+    );
+    sig[0] ^= 1;
+    assert!(authenticate(&hash, &sig).is_err());
+}
+
+#[test]
+#[ignore = "requires SYNXCLIP_SIGNED_EXE and SYNXCLIP_TEST_OLD_EXE"]
+fn locked_backup_and_missing_mirror_preserve_original() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let old = PathBuf::from(env::var_os("SYNXCLIP_TEST_OLD_EXE").unwrap());
+    let new = PathBuf::from(env::var_os("SYNXCLIP_SIGNED_EXE").unwrap());
+    let dir = env::current_dir()
+        .unwrap()
+        .join(format!("target/locked-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("synxclip.exe");
+    let backup = dir.join("previous.exe.bak");
+    fs::copy(&old, &exe).unwrap();
+    let lock = fs::File::options()
+        .write(true)
+        .share_mode(0)
+        .create_new(true)
+        .open(&backup)
+        .unwrap();
+    let hash = install::digest(&new).unwrap();
+    authenticate(&hash, &fs::read(new.with_extension("exe.sig")).unwrap()).unwrap();
+    let (stage, mut file) = install::Stage::new(&exe).unwrap();
+    std::io::copy(&mut fs::File::open(&new).unwrap(), &mut file).unwrap();
+    drop(file);
+    stage
+        .verify(install::identity(&new).unwrap(), &hash)
+        .unwrap();
+    let previous = install::identity(&old).unwrap();
+    let synced = stage
+        .install(&exe, previous, &dir, Some(&dir.join("missing.exe")), &hash)
+        .unwrap();
+    assert!(!synced);
+    drop(lock);
+    assert_eq!(install::digest(&exe).unwrap(), hash);
+    assert_eq!(fs::metadata(backup).unwrap().len(), 0);
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| install::identity(&e.path()) == Some(previous))
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -5,6 +5,7 @@ use rune::{AppHandle, Color, Drag, El, Phase, Pixels, ScrollSpec, SurfaceFit, Tx
 
 use std::{
     fs,
+    io::{self, Read},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,7 +15,7 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const WHITE: &str = "#ffffff";
@@ -59,6 +60,9 @@ struct Trim {
 #[derive(Default)]
 pub struct Library {
     clips: Vec<Clip>,
+    total_bytes: u64,
+    backup_bytes: u64,
+    revision: u64,
     groups: Vec<Vec<usize>>,
     index: usize,
     generation: u64,
@@ -150,7 +154,7 @@ fn decode(
     } else {
         let old = key.as_ref().and_then(|k| cache.lock().unwrap().meta.get(k));
         Some(old.unwrap_or_else(|| {
-            let value = probe(path);
+            let value = probe_with(path, Some(flag));
             if value.duration > 0.
                 && let Some(k) = &key
             {
@@ -181,7 +185,8 @@ fn decode(
             return (meta, hit);
         }
     }
-    let pixels = frame(path, shape, at).map(|data| Pixels::from_rgba(shape.0, shape.1, data));
+    let pixels = frame_with(path, shape, at, Some(flag))
+        .map(|data| Pixels::from_rgba(shape.0, shape.1, data));
     if let (Some(k), Some(px)) = (key, &pixels) {
         let mut cache = cache.lock().unwrap();
         if shape == TILE {
@@ -392,6 +397,10 @@ impl Library {
         self.request.store(false, Ordering::Release);
         self.leave();
         self.active.store(false, Ordering::Release);
+        for clip in &self.clips {
+            clip.visible.store(false, Ordering::Release);
+            clip.cover_visible.store(false, Ordering::Release);
+        }
         let generation = self.generation.wrapping_add(1);
         *self = Self {
             generation,
@@ -400,7 +409,10 @@ impl Library {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.clips.iter().map(|c| c.size).sum()
+        self.total_bytes
+    }
+    pub fn backups(&self) -> u64 {
+        self.backup_bytes
     }
     pub fn deferred(&self) -> bool {
         self.dirty && !self.viewing()
@@ -423,20 +435,22 @@ impl Library {
         }
     }
     fn insert_saved(&mut self, clip: Clip) {
-        // Indices can shift. Rebind visibility callbacks and reject old replies.
-        self.generation = self.generation.wrapping_add(1);
-        for c in &mut self.clips {
-            c.visible.store(false, Ordering::Release);
-            c.cover_visible.store(false, Ordering::Release);
-            c.thumb = None;
-            c.cover = None;
+        let selected = self.clips.get(self.index).map(|c| c.path.clone());
+        self.total_bytes = self.total_bytes.saturating_add(clip.size);
+        if let Some(i) = self.clips.iter().position(|c| c.path == clip.path) {
+            let replaced = self.clips.remove(i);
+            self.total_bytes = self.total_bytes.saturating_sub(replaced.size);
         }
-        self.clips.retain(|c| c.path != clip.path);
         let at = self.clips.partition_point(|c| c.modified > clip.modified);
         self.clips.insert(at, clip);
         self.clips.truncate(500);
         self.groups = group_by_day(&self.clips);
-        self.select(0);
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(i) = selected.and_then(|path| self.clips.iter().position(|c| c.path == path)) {
+            self.index = i;
+        } else {
+            self.select(0);
+        }
     }
     pub fn refresh(&mut self, handle: AppHandle<Model>, directory: PathBuf) {
         if self.viewing() {
@@ -453,7 +467,7 @@ impl Library {
         let pending = worker.pending.clone();
         self.worker = Some(worker);
         thread::spawn(move || {
-            let entries = scan(&directory);
+            let (entries, total, backups) = scan(&directory);
             let groups = group_by_day(&entries);
             if !active.load(Ordering::Acquire) {
                 return;
@@ -463,6 +477,8 @@ impl Library {
                 if l.generation != generation {
                     return;
                 }
+                l.total_bytes = total;
+                l.backup_bytes = backups;
                 l.ready = true;
                 l.clips = entries;
                 l.groups = groups;
@@ -495,6 +511,15 @@ impl Library {
                         if l.generation != generation || !flag.load(Ordering::Acquire) {
                             return;
                         }
+                        // Saves can shift indices while a worker is decoding.
+                        let i = if l.clips.get(i).is_some_and(|c| c.path == path) {
+                            i
+                        } else if let Some(index) = l.clips.iter().position(|c| c.path == path) {
+                            index
+                        } else {
+                            return;
+                        };
+                        l.revision = l.revision.wrapping_add(1);
                         let Some(c) = l.clips.get_mut(i) else {
                             return;
                         };
@@ -559,6 +584,7 @@ impl Library {
         };
         c.visible.store(false, Ordering::Release);
         if !on {
+            self.revision = self.revision.wrapping_add(1);
             c.thumb = None;
             return;
         }
@@ -637,32 +663,42 @@ pub fn local_time(time: SystemTime) -> (String, String) {
     )
 }
 
-fn scan(dir: &Path) -> Vec<Clip> {
-    let today = local_time(SystemTime::now()).0;
-    let mut files = Vec::new();
-    let Ok(items) = fs::read_dir(dir) else {
-        return vec![];
-    };
-    for entry in items.flatten() {
-        let path = entry.path();
-        if !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
-        {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() || meta.is_symlink() {
-            continue;
-        }
-        files.push((meta.modified().unwrap_or(UNIX_EPOCH), path, meta.len()));
-    }
-    files.sort_unstable_by_key(|file| std::cmp::Reverse(file.0));
-    files
+fn media_files(dir: &Path) -> impl Iterator<Item = (SystemTime, PathBuf, u64)> {
+    fs::read_dir(dir)
         .into_iter()
-        .take(500)
-        .map(|(date, path, size)| make_clip(date, path, size, &today))
-        .collect()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.extension()?.eq_ignore_ascii_case("mp4") {
+                return None;
+            }
+            let m = entry.metadata().ok()?;
+            (m.is_file() && !m.is_symlink())
+                .then(|| (m.modified().unwrap_or(UNIX_EPOCH), path, m.len()))
+        })
+}
+
+fn scan(dir: &Path) -> (Vec<Clip>, u64, u64) {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let today = local_time(SystemTime::now()).0;
+    let mut newest = BinaryHeap::with_capacity(501);
+    let mut total = 0u64;
+    for file in media_files(dir) {
+        total = total.saturating_add(file.2);
+        newest.push(Reverse(file));
+        if newest.len() > 500 {
+            newest.pop();
+        }
+    }
+    let backups =
+        media_files(&dir.join("Originals")).fold(0u64, |sum, (_, _, n)| sum.saturating_add(n));
+    let clips = newest
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((date, path, size))| make_clip(date, path, size, &today))
+        .collect();
+    (clips, total, backups)
 }
 
 fn make_clip(date: SystemTime, path: PathBuf, size: u64, today: &str) -> Clip {
@@ -731,22 +767,101 @@ fn helper(name: &str) -> Command {
     cmd
 }
 
+static STOP: AtomicBool = AtomicBool::new(false);
+static HELPERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static EXPORTS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub fn shutdown() {
+    STOP.store(true, Ordering::Release);
+    // Let in-progress publication finish and remove uncommitted trim files.
+    for worker in EXPORTS.lock().unwrap().drain(..) {
+        let _ = worker.join();
+    }
+    drop(HELPERS.write().unwrap());
+}
+
+fn run_media(
+    cmd: &mut Command,
+    limit: usize,
+    timeout: Duration,
+    flag: Option<&AtomicBool>,
+) -> io::Result<Vec<u8>> {
+    let _active = HELPERS.read().unwrap();
+    let cancelled =
+        || STOP.load(Ordering::Acquire) || flag.is_some_and(|f| !f.load(Ordering::Acquire));
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut child = cmd
+        .stdout(if limit == 0 {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .spawn()?;
+    // Drain the pipe concurrently so a full video frame cannot block the child.
+    let reader = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut bytes = Vec::with_capacity(limit.min(4 << 20));
+            pipe.take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        if cancelled() {
+            break Err(io::ErrorKind::Interrupted.into());
+        }
+        if start.elapsed() >= timeout {
+            break Err(io::ErrorKind::TimedOut.into());
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Err(e) => break Err(e),
+            Ok(None) => thread::sleep(Duration::from_millis(if limit == 0 { 80 } else { 10 })),
+        }
+    };
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let bytes = reader.map_or(Ok(Vec::new()), |r| {
+        r.join()
+            .unwrap_or_else(|_| Err(io::Error::other("Media reader failed")))
+    });
+    if !status?.success() {
+        return Err(io::Error::other("Media helper failed"));
+    }
+    let bytes = bytes?;
+    if bytes.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
 fn probe(path: &Path) -> Meta {
-    let Ok(out) = helper("ffprobe.exe")
-        .args([
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "format=duration:stream=width,height,avg_frame_rate",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-    else {
+    probe_with(path, None)
+}
+fn probe_with(path: &Path, flag: Option<&AtomicBool>) -> Meta {
+    let Ok(out) = run_media(
+        helper("ffprobe.exe")
+            .args([
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "format=duration:stream=width,height,avg_frame_rate",
+                "-of",
+                "json",
+            ])
+            .arg(path),
+        65536,
+        Duration::from_secs(5),
+        flag,
+    ) else {
         return Meta::default();
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out) else {
         return Meta::default();
     };
     let s = &v["streams"][0];
@@ -769,7 +884,15 @@ fn probe(path: &Path) -> Meta {
     }
 }
 
-fn frame(path: &Path, (w, h): (u32, u32), position: f64) -> Option<Vec<u8>> {
+fn frame(path: &Path, shape: (u32, u32), position: f64) -> Option<Vec<u8>> {
+    frame_with(path, shape, position, None)
+}
+fn frame_with(
+    path: &Path,
+    (w, h): (u32, u32),
+    position: f64,
+    flag: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
     let mut cmd = helper("ffmpeg.exe");
     cmd.args(["-threads", "1"]);
     let filter = if (w, h) == STRIP {
@@ -786,10 +909,9 @@ fn frame(path: &Path, (w, h): (u32, u32), position: f64) -> Option<Vec<u8>> {
         cmd.arg("-ss").arg(format!("{position:.3}"));
         format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
     };
-    let out = cmd
-        .arg("-i")
-        .arg(path)
-        .args([
+    let limit = (w * h * 4) as usize;
+    let out = run_media(
+        cmd.arg("-i").arg(path).args([
             "-map",
             "0:v:0",
             "-an",
@@ -804,10 +926,13 @@ fn frame(path: &Path, (w, h): (u32, u32), position: f64) -> Option<Vec<u8>> {
             "-f",
             "rawvideo",
             "pipe:1",
-        ])
-        .output()
-        .ok()?;
-    (out.status.success() && out.stdout.len() == (w * h * 4) as usize).then_some(out.stdout)
+        ]),
+        limit,
+        Duration::from_secs(if (w, h) == STRIP { 30 } else { 10 }),
+        flag,
+    )
+    .ok()?;
+    (out.len() == limit).then_some(out)
 }
 
 fn play(m: &mut Model) {
@@ -909,25 +1034,23 @@ fn export(path: &Path, start: f64, duration: f64, exact: bool) -> Result<PathBuf
     } else {
         cmd.args(["-c", "copy"]);
     }
-    let result = cmd
-        .args(["-f", "mp4"])
-        .arg(&tmp)
-        .status()
-        .map_err(|e| e.to_string())
-        .and_then(|s| {
-            let actual = probe(&tmp).duration;
-            if s.success()
-                && actual > 0.
-                && (actual - duration).abs() <= 0.15
-                && frame(&tmp, TILE, 0.).is_some()
-            {
-                Ok(())
-            } else {
-                Err("Trim failed validation. Try Exact cut. The original is unchanged.".into())
-            }
-        })
-        .and_then(|()| crate::windows::publish(&tmp, &dst).map_err(|e| e.to_string()))
-        .map(|()| dst);
+    let result = run_media(
+        cmd.args(["-f", "mp4"]).arg(&tmp),
+        0,
+        Duration::from_secs(1200),
+        None,
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|_| {
+        let actual = probe(&tmp).duration;
+        if actual > 0. && (actual - duration).abs() <= 0.15 && frame(&tmp, TILE, 0.).is_some() {
+            Ok(())
+        } else {
+            Err("Trim failed validation. Try Exact cut. The original is unchanged.".into())
+        }
+    })
+    .and_then(|()| crate::windows::publish(&tmp, &dst).map_err(|e| e.to_string()))
+    .map(|()| dst);
     let _ = fs::remove_file(tmp);
     result
 }
@@ -962,7 +1085,9 @@ fn save(m: &mut Model, replace_original: bool) {
     l.leave();
     l.cursor = cursor;
     l.note.clear();
-    thread::spawn(move || {
+    let mut jobs = EXPORTS.lock().unwrap();
+    jobs.retain(|job| !job.is_finished());
+    jobs.push(thread::spawn(move || {
         let result = export(&path, a, d, exact);
         let mut message = String::new();
         if let Ok(rendered) = &result
@@ -991,6 +1116,12 @@ fn save(m: &mut Model, replace_original: bool) {
         handle.update(move |m, _| {
             let l = &mut m.library;
             if l.generation != g {
+                if l.active.load(Ordering::Acquire)
+                    && result.is_ok()
+                    && path.parent() == Some(m.applied.directory().as_path())
+                {
+                    l.refresh(ui, m.applied.directory());
+                }
                 return;
             }
             match result {
@@ -1012,7 +1143,7 @@ fn save(m: &mut Model, replace_original: bool) {
                 }
             }
         });
-    });
+    }));
 }
 
 fn clock(t: f64, precise: bool) -> String {
@@ -1082,7 +1213,9 @@ fn backdrop(l: &Library, c: &Clip, w: f32, h: f32, editing: bool) -> El {
     ))
 }
 
-fn tile(c: &Clip, i: usize, g: u64) -> El {
+fn tile(c: &Clip, g: u64) -> El {
+    let click = c.path.clone();
+    let visible = c.path.clone();
     let mut photo = el()
         .size(260., 146.)
         .radius(8.)
@@ -1101,23 +1234,75 @@ fn tile(c: &Clip, i: usize, g: u64) -> El {
             .child(txt(&clock(c.meta.duration, false), 12., WHITE).absolute(221., 122.));
     }
     col()
-        .key(format!("clip-{g}-{i}"))
         .size(260., 180.)
         .gap(7.)
         .role("button")
         .label(c.title.clone())
         .focusable(true)
         .on_press(move |m: &mut Model| {
-            m.show_clip = true;
-            m.library.select(i)
+            if let Some(i) = m.library.clips.iter().position(|c| c.path == click) {
+                m.show_clip = true;
+                m.library.select(i);
+            }
         })
         .on_visible(move |m: &mut Model, on, _| {
-            if m.library.generation == g {
+            if m.library.generation == g
+                && let Some(i) = m.library.clips.iter().position(|c| c.path == visible)
+            {
                 m.library.visible(i, on)
             }
         })
         .child(photo)
         .child(txt(&c.title, 13., WHITE).w(259.).truncate())
+}
+
+fn group_key(l: &Library, j: usize) -> String {
+    let first = &l.clips[l.groups[j][0]];
+    format!("{}-{}-{}", l.generation, first.day, first.game)
+}
+fn shelf(l: &Library, j: usize, w: f32) -> El {
+    let ids = &l.groups[j];
+    let first = &l.clips[ids[0]];
+    let mut title = row()
+        .h(20.)
+        .center_y()
+        .gap(6.)
+        .child(txt(&first.day, 14., WHITE));
+    if !first.game.is_empty() {
+        title = title.child(txt(&format!("\u{b7}  {}", first.game), 14., GREY));
+    }
+    let key = group_key(l, j);
+    let strip = row()
+        .key(format!("strip-{key}"))
+        .size(w, 180.)
+        .scroll_x()
+        .px(40.)
+        .child(
+            row()
+                .key(format!("cards-{key}"))
+                .h(180.)
+                .gap(16.)
+                .virtual_cols(
+                    ids.len(),
+                    260.,
+                    move |m: &Model, k| {
+                        let l = &m.library;
+                        l.clips[l.groups[j][k]].path.to_string_lossy()
+                    },
+                    move |m: &Model, k| {
+                        let l = &m.library;
+                        tile(&l.clips[l.groups[j][k]], l.generation)
+                    },
+                )
+                .virtual_rows_version((l.generation, l.revision, j))
+                .virtual_overscan(280., 80.),
+        );
+    col()
+        .w(w)
+        .h(216.)
+        .gap(16.)
+        .child(row().px(40.).child(title))
+        .child(strip)
 }
 
 pub fn moments(s: &Model, w: f32, h: f32) -> El {
@@ -1141,38 +1326,27 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
     if !l.note.is_empty() {
         info.push_str(&format!("  ·  {}", l.note));
     }
-    let mut list = col()
-        .key(format!("moments-shelf-{}", l.generation))
+    let version = (l.generation, l.revision, w.to_bits());
+    let list = col()
+        .key("moments-shelf")
         .absolute(0., 486.)
         .size(w, (h - 486.).max(60.))
         .scroll(ScrollSpec::default())
-        .gap(24.)
-        .py(12.);
-    for (j, ids) in l.groups.iter().enumerate() {
-        let first = &l.clips[ids[0]];
-        let (day, game) = (&first.day, &first.game);
-        let mut title = row().h(20.).center_y().gap(6.).child(txt(day, 14., WHITE));
-        if !game.is_empty() {
-            title = title.child(txt(&format!("·  {game}"), 14., GREY));
-        }
-        let mut strip = row()
-            .key(format!("group-{}-{j}", l.generation))
-            .size(w, 180.)
-            .scroll_x()
-            .gap(16.)
-            .px(40.);
-        for &i in ids {
-            strip = strip.child(tile(&l.clips[i], i, l.generation));
-        }
-        list = list.child(
+        .py(12.)
+        .child(
             col()
+                .key("moment-groups")
                 .w(w)
-                .h(216.)
-                .gap(16.)
-                .child(row().px(40.).child(title))
-                .child(strip),
+                .gap(24.)
+                .virtual_rows(
+                    l.groups.len(),
+                    216.,
+                    |m: &Model, j| group_key(&m.library, j).into(),
+                    move |m: &Model, j| shelf(&m.library, j, w),
+                )
+                .virtual_rows_version(version)
+                .virtual_overscan(220., 80.),
         );
-    }
     if !s.show_clip && s.live.is_some() {
         return el()
             .size(w, h)
@@ -1572,6 +1746,87 @@ mod tests {
         d
     }
     #[test]
+    fn large_shelf_only_mounts_nearby_cards() {
+        let mut m = Model::new(mpsc::channel().0, Default::default());
+        let l = &mut m.library;
+        l.clips = (0..500)
+            .map(|i| Clip {
+                path: PathBuf::from(format!("{i}.mp4")),
+                ..Default::default()
+            })
+            .collect();
+        l.ready = true;
+        l.groups = group_by_day(&l.clips);
+        let mut rt = rune::Runtime::new(
+            m,
+            crate::ui::view,
+            (1280., 800.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        for _ in 0..4 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.find("0.mp4").is_some());
+        assert!(rt.find("499.mp4").is_none());
+        rt.state.library.select(2);
+        rt.state.library.insert_saved(Clip {
+            path: PathBuf::from("new.mp4"),
+            ..Default::default()
+        });
+        let l = &rt.state.library;
+        assert_eq!(l.clips[l.index].path, Path::new("2.mp4"));
+        rt.update(|_, _| {});
+        for _ in 0..4 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.find("new.mp4").is_some());
+        rt.update(|_, tx| tx.scroll_into_view("450.mp4"));
+        for _ in 0..20 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.find("450.mp4").is_some());
+        assert!(rt.find("new.mp4").is_none());
+    }
+    #[test]
+    fn helpers_timeout_and_cancel() {
+        for cancel in [true, false] {
+            let flag = Arc::new(AtomicBool::new(true));
+            let f = flag.clone();
+            let t = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                f.store(!cancel, Ordering::Release);
+            });
+            let mut cmd = Command::new("ping.exe");
+            cmd.creation_flags(0x08000000)
+                .args(["-n", "8", "127.0.0.1"]);
+            let result = run_media(&mut cmd, 4096, Duration::from_millis(400), Some(&flag));
+            t.join().unwrap();
+            assert_eq!(
+                result.unwrap_err().kind(),
+                if cancel {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::TimedOut
+                }
+            );
+        }
+    }
+    #[test]
+    fn totals_include_clips_beyond_shelf_and_separate_originals() {
+        let dir = dir("many");
+        fs::create_dir_all(dir.join("Originals")).unwrap();
+        for n in 0..505 {
+            fs::write(dir.join(format!("{n}.mp4")), b"12").unwrap();
+        }
+        fs::write(dir.join("Originals/backup.mp4"), b"1234").unwrap();
+        let (clips, total, backups) = scan(&dir);
+        assert_eq!((clips.len(), total, backups), (500, 1010, 4));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn navigation_prioritizes_latest_requests_and_discards_stale_indices() {
         let (worker, _rx) = Worker::new();
         let live = Arc::new(AtomicBool::new(true));
@@ -1627,7 +1882,7 @@ mod tests {
         fs::write(&src, b"original").unwrap();
         fs::write(&dst, b"edited").unwrap();
         assert!(crate::windows::publish(&dst, &src).is_err());
-        let clips = scan(&d);
+        let (clips, _, _) = scan(&d);
         assert!(
             clips
                 .iter()

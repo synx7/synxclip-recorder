@@ -33,6 +33,7 @@ impl Demand {
 pub enum Command {
     Open(bool),
     Arm(Settings),
+    Detected(Vec<std::path::PathBuf>),
     Preview(Option<Settings>),
     Demand(Demand),
     FrameReady,
@@ -62,6 +63,7 @@ pub struct Status {
     pub seconds: f64,
     pub bytes: usize,
     pub note: String,
+    pub audio_warning: String,
     pub result: String,
     pub saving: bool,
     pub key: String,
@@ -107,10 +109,11 @@ pub fn run(
     rx: Receiver<Command>,
     tx: Sender<Command>,
     cfg: Settings,
+    discover_later: bool,
     indicator: impl FnMut(ReplayIndicator),
 ) {
     let directory = settings::clips();
-    run_in(ui, rx, tx, cfg, directory, indicator);
+    run_in(ui, rx, tx, cfg, directory, discover_later, indicator);
 }
 fn run_in(
     ui: AppHandle<Model>,
@@ -118,12 +121,23 @@ fn run_in(
     tx: Sender<Command>,
     cfg: Settings,
     output: std::path::PathBuf,
+    discover_later: bool,
     mut indicator: impl FnMut(ReplayIndicator),
 ) {
     let mut events = Some(windows::Listener::spawn(tx.clone(), cfg.keys));
     // Queue auto-start only after the listener has reported hotkey and event-hook availability.
     if (cfg.auto || cfg.on_launch) && !cfg.desktop && cfg.game.is_absolute() {
         let _ = tx.send(Command::Arm(cfg));
+        if discover_later {
+            let notify = tx.clone();
+            thread::spawn(move || {
+                let paths = crate::catalog::scan(None)
+                    .into_iter()
+                    .map(|g| g.path)
+                    .collect();
+                let _ = notify.send(Command::Detected(paths));
+            });
+        }
     }
     let mut state = Status::default();
     let mut armed: Option<Settings> = None;
@@ -136,6 +150,8 @@ fn run_in(
     let mut idle_rate = 0;
     let mut declined = None;
     let mut writer: Option<thread::JoinHandle<()>> = None;
+    let mut outstanding = 0usize;
+    let mut last_stamp = 0u128;
     let mut previous = Status::default();
     let mut last_indicator = ReplayIndicator::Off;
     let preview_queued = Arc::new(AtomicBool::new(false));
@@ -218,6 +234,19 @@ fn run_in(
                 session = Some(Session::start(0, &config));
                 armed = Some(config);
             }
+            Some(Command::Detected(paths)) => {
+                // A late scan must never re-arm a stopped recorder.
+                if let Some(cfg) = armed.as_mut()
+                    && cfg.auto
+                    && cfg.include_detected(&paths)
+                {
+                    discover = session.is_none();
+                }
+                ui.update(move |m, _| {
+                    m.applied.include_detected(&paths);
+                    m.draft.include_detected(&paths);
+                });
+            }
             Some(Command::Apply(cfg))
                 if armed
                     .as_ref()
@@ -257,54 +286,69 @@ fn run_in(
                 state.note.clear();
             }
             Some(Command::Save) => {
-                if !state.saving {
-                    if let Some(s) = &session {
-                        match s.pending_save() {
-                            Ok(finish) => {
-                                state.saving = true;
-                                state.result = "Saving replay…".into();
-                                let done = tx.clone();
-                                let path = armed
-                                    .as_ref()
-                                    .and_then(|a| a.folder.clone())
-                                    .unwrap_or_else(|| output.clone());
-                                let feedback = armed.as_ref().map(|a| (a.sound, a.notify));
-                                let title = if state.target.as_os_str().is_empty() {
-                                    armed.as_ref().map(Settings::name).unwrap_or_default()
-                                } else {
-                                    Settings::game_name(&state.target)
-                                };
-                                writer = Some(thread::spawn(move || {
-                                    let stamp = SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis();
-                                    let name = format!("{title} - Replay-{stamp}.mp4");
-                                    let snapshot = finish();
-                                    let result = std::fs::create_dir_all(&path)
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|_| snapshot.write_mp4(&path.join(&name)));
-                                    if result.is_ok()
-                                        && let Some((sound, notify)) = feedback
-                                    {
-                                        windows::feedback(sound, notify);
-                                    }
-                                    let _ = done.send(Command::Saved(result.map(|()| {
-                                        let file = path.join(name);
-                                        let metadata = file.symlink_metadata().ok();
-                                        (file, metadata)
-                                    })));
-                                }));
+                if outstanding >= 2 {
+                    state.result = "Two replays are saving. Please wait.".into();
+                } else if let Some(s) = &session {
+                    match s.pending_save() {
+                        Ok(finish) => {
+                            state.saving = true;
+                            outstanding += 1;
+                            state.result = if outstanding == 2 {
+                                "Second replay queued."
+                            } else {
+                                "Saving replay..."
                             }
-                            Err(e) => state.result = format!("Save failed: {e}"),
+                            .into();
+                            let done = tx.clone();
+                            let path = armed
+                                .as_ref()
+                                .and_then(|a| a.folder.clone())
+                                .unwrap_or_else(|| output.clone());
+                            let feedback = armed.as_ref().map(|a| (a.sound, a.notify));
+                            let title = if state.target.as_os_str().is_empty() {
+                                armed.as_ref().map(Settings::name).unwrap_or_default()
+                            } else {
+                                Settings::game_name(&state.target)
+                            };
+                            // Snapshot at keypress. Only one extra snapshot can be
+                            // pending, sharing encoded packets with the bounded ring.
+                            let stamp = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis()
+                                .max(last_stamp + 1);
+                            last_stamp = stamp;
+                            let prior = writer.take();
+                            writer = Some(thread::spawn(move || {
+                                let name = format!("{title} - Replay-{stamp}.mp4");
+                                let snapshot = finish();
+                                if let Some(t) = prior {
+                                    let _ = t.join();
+                                }
+                                let result = std::fs::create_dir_all(&path)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|_| snapshot.write_mp4(&path.join(&name)));
+                                if result.is_ok()
+                                    && let Some((sound, notify)) = feedback
+                                {
+                                    windows::feedback(sound, notify);
+                                }
+                                let _ = done.send(Command::Saved(result.map(|()| {
+                                    let file = path.join(name);
+                                    let metadata = file.symlink_metadata().ok();
+                                    (file, metadata)
+                                })));
+                            }));
                         }
-                    } else {
-                        state.result = "Start replay to save a clip.".into();
+                        Err(e) => state.result = format!("Save failed: {e}"),
                     }
+                } else {
+                    state.result = "Start replay to save a clip.".into();
                 }
             }
             Some(Command::Saved(result)) => {
-                state.saving = false;
+                outstanding = outstanding.saturating_sub(1);
+                state.saving = outstanding != 0;
                 state.result = match result {
                     Ok((path, metadata)) => {
                         let name = path
@@ -326,7 +370,12 @@ fn run_in(
                     }
                     Err(e) => format!("Save failed: {e}"),
                 };
-                if let Some(t) = writer.take() {
+                if state.saving && !state.result.starts_with("Save failed") {
+                    state.result = "Saving queued replay...".into();
+                }
+                if !state.saving
+                    && let Some(t) = writer.take()
+                {
                     let _ = t.join();
                 }
             }
@@ -404,6 +453,10 @@ fn run_in(
             .or(idle.as_ref())
             .is_some_and(|s| windows::minimized(s.hwnd));
         state.active = session.is_some();
+        state.audio_warning = session
+            .as_ref()
+            .map(Session::audio_warning)
+            .unwrap_or_default();
         state.waiting = !state.active && armed.is_some();
         // A session exists before the encoder delivers its first keyframe. Check
         // the actual buffer on the existing worker cadence, even with no window.
@@ -427,7 +480,7 @@ fn run_in(
         if let Some(s) = session.as_ref().or(idle.as_ref()) {
             let wanted =
                 visible && !state.source().as_os_str().is_empty() && demand.wants(state.source());
-            s.configure_preview(if wanted { rate } else { 0 }, || {
+            s.configure_preview(if wanted { rate } else { 0 }, &preview_queued, || {
                 let tx = tx.clone();
                 Box::new(move || {
                     let _ = tx.send(Command::FrameReady);
@@ -486,7 +539,7 @@ fn tray_waits_for_buffered_video() {
 
 #[test]
 #[ignore = "Windows hardware encoder and desktop message queue required"]
-fn two_background_saves() {
+fn sequential_and_overlapping_background_saves() {
     use std::{fs, time::Instant};
     let (tx, rx) = mpsc::channel();
     let app = rune::AppSpec::without_init("Smoke", (1280., 800.), crate::ui::view)
@@ -510,7 +563,7 @@ fn two_background_saves() {
     )
     .unwrap();
     let worker = thread::spawn(move || {
-        run_in(ui, rx, cmd, Settings::default(), output, |state| {
+        run_in(ui, rx, cmd, Settings::default(), output, false, |state| {
             state.update_tray(&tray);
             changes.send(state).unwrap();
         });
@@ -527,13 +580,17 @@ fn two_background_saves() {
             .unwrap();
         }
         tx.send(Command::TestHotkey).unwrap();
+        if i == 2 {
+            tx.send(Command::TestHotkey).unwrap();
+            tx.send(Command::TestHotkey).unwrap(); // bounded at one extra save
+        }
         let start = Instant::now();
         while fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
             .count()
-            < i
+            < if i == 2 { 3 } else { 1 }
         {
             assert!(
                 start.elapsed() < Duration::from_secs(6),
@@ -551,6 +608,7 @@ fn two_background_saves() {
         states == [Starting, Buffering, Off] || states == [Buffering, Off],
         "{states:?}"
     );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     for file in fs::read_dir(dir).unwrap() {
         let file = file.unwrap().path();
         eprintln!("{}", file.display());
