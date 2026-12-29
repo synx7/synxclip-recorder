@@ -861,13 +861,26 @@ fn games(s: &Model, w: f32, h: f32) -> El {
     if s.draft.games().next().is_none() && s.catalog.is_empty() {
         list = list.child(display("No games found yet", 26., WHITE));
     }
+    let key = Settings::game_key;
+    let known: std::collections::HashSet<_> = s.draft.games().map(|p| key(p)).collect();
+    let entries: std::collections::HashMap<_, _> =
+        s.catalog.iter().rev().map(|g| (key(&g.path), g)).collect();
+    let disabled: std::collections::HashSet<_> =
+        s.applied.disabled_games.iter().map(|p| key(p)).collect();
+    let recorded: std::collections::HashSet<_> = std::iter::once(&s.applied.game)
+        .chain(&s.applied.other_games)
+        .filter(|p| p.is_absolute())
+        .map(|p| key(p))
+        .filter(|k| !disabled.contains(k))
+        .collect();
     let discovered = s
         .catalog
         .iter()
-        .filter(|g| !s.draft.games().any(|p| windows::same_path(p, &g.path)))
+        .filter(|g| !known.contains(&key(&g.path)))
         .map(|g| &g.path);
     for (idx, path) in s.draft.games().chain(discovered).enumerate() {
-        let entry = s.catalog.iter().find(|g| windows::same_path(path, &g.path));
+        let id = key(path);
+        let entry = entries.get(&id).copied();
         let name = Settings::game_name(path);
         let title = entry.map_or(name.as_str(), |g| &g.name);
         let (info, thumbnail) = s.library.game_summary(&name);
@@ -902,10 +915,7 @@ fn games(s: &Model, w: f32, h: f32) -> El {
             cover = cover.child(display(&name.chars().take(1).collect::<String>(), 34., DIM));
         }
         // The per-game rule is independent of the global replay status.
-        let on = s
-            .applied
-            .enabled_games()
-            .any(|p| windows::same_path(p, path));
+        let on = recorded.contains(&id);
         let path = path.clone();
         let mut details = vec![];
         if thumbnail.is_some() || active || entry.is_none() {
@@ -1237,4 +1247,25 @@ fn artwork_is_kept_only_for_visible_games() {
     m.cover_visible(a, false, None, true);
     decode(&mut m, None);
     assert!(m.catalog[0].sources.is_empty() && m.catalog[0].art.is_none());
+}
+
+#[test]
+fn large_games_page() {
+    let mut cfg = Settings::default();
+    for index in 0..500 {
+        let path = std::path::PathBuf::from(format!(r"C:\Games\Game{index}.exe"));
+        if index % 10 == 0 {
+            cfg.disabled_games.push(path)
+        } else {
+            cfg.other_games.push(path)
+        }
+    }
+    let model = Model::new(std::sync::mpsc::channel().0, cfg);
+    let start = std::time::Instant::now();
+    let _page = games(&model, 1280., 800.);
+    let elapsed = start.elapsed();
+    eprintln!("500 game page build {elapsed:?}");
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < std::time::Duration::from_secs(1));
+    }
 }

@@ -148,11 +148,39 @@ fn log_engine_error(message: &str) {
         let _ = writeln!(log, "{seconds} {message}");
     }
 }
+fn expired_fallback(
+    since: &mut Option<std::time::Instant>,
+    alive: bool,
+    now: std::time::Instant,
+) -> bool {
+    if alive {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(30)
+}
+
+#[test]
+fn retry_grace_resets_when_the_game_returns() {
+    let t = std::time::Instant::now();
+    let mut since = None;
+    for (second, alive, expired) in [
+        (0, false, false),
+        (29, false, false),
+        (30, true, false),
+        (60, false, false),
+        (89, false, false),
+        (90, false, true),
+    ] {
+        assert_eq!(
+            expired_fallback(&mut since, alive, t + Duration::from_secs(second)),
+            expired
+        );
+    }
+}
+
 fn target_allowed(cfg: &Settings, target: &std::path::Path) -> bool {
-    cfg.desktop
-        || cfg
-            .enabled_games()
-            .any(|game| windows::same_path(game, target))
+    cfg.desktop || cfg.records(target)
 }
 // Only known temporary GPU and watchdog failures may start another
 // automatic session. Windows cancellation, denied access and service errors
@@ -215,6 +243,7 @@ fn run_in(
     let mut attempts = 0;
     let mut resume_at: Option<std::time::Instant> = None;
     // Keep at most one stopped session until the same game has fresh video.
+    let mut missing_since = None;
     let mut fallback: Option<(std::path::PathBuf, Session)> = None;
     let mut session: Option<Session> = None;
     // A visible, unarmed game preview has no encoder, audio or replay history.
@@ -429,10 +458,11 @@ fn run_in(
                 state.note.clear();
             }
             Some(Command::Save) => {
+                let source = fallback.as_ref().map(|(_, s)| s).or(session.as_ref());
                 if outstanding >= 2 {
                     state.result = SaveOutcome::Busy;
-                } else if let Some(s) = fallback.as_ref().map(|(_, s)| s).or(session.as_ref()) {
-                    match s.pending_save() {
+                } else if let Some(s) = source {
+                    match s.prepare_save(outstanding != 0) {
                         Ok(finish) => {
                             state.saving = true;
                             outstanding += 1;
@@ -578,6 +608,9 @@ fn run_in(
             resume_at = None;
             fallback = None;
         }
+        if fallback.is_none() || session.is_some() {
+            missing_since = None;
+        }
         if let Some(deadline) = resume_at {
             discover = std::time::Instant::now() >= deadline;
             if discover {
@@ -600,6 +633,14 @@ fn run_in(
                 }
                 state.target = game;
                 session = Some(Session::start(hwnd, s));
+            } else if let Some((path, stopped)) = &fallback {
+                // A minimized but still valid game can resume. Retain the
+                // last replay only briefly if its window actually disappeared.
+                let alive = windows::still_target(stopped.hwnd, path);
+                if expired_fallback(&mut missing_since, alive, std::time::Instant::now()) {
+                    fallback = None;
+                    attempts = 0;
+                }
             } else if !s.auto {
                 state.note = "Open the selected game first, then start replay.".into();
                 armed = None;

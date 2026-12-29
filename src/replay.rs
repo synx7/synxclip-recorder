@@ -112,6 +112,31 @@ impl Chunks {
     }
 }
 
+// Own the save's references and release each completed chunk without
+// touching the recorder's copy or cloning individual packets.
+#[derive(Default)]
+struct PacketCursor {
+    chunks: Chunks,
+    index: usize,
+}
+impl PacketCursor {
+    fn new(chunks: Chunks) -> Self {
+        Self { chunks, index: 0 }
+    }
+    fn peek(&self) -> Option<&Packet> {
+        self.chunks.front().get(self.index)
+    }
+    fn advance(&mut self) {
+        self.index += 1;
+        if self.index == self.chunks.front().len() {
+            if self.chunks.sealed.pop_front().is_none() {
+                self.chunks.open.clear();
+            }
+            self.index = 0;
+        }
+    }
+}
+
 pub struct Replay {
     video: Chunks,
     audio: Chunks,
@@ -268,6 +293,15 @@ impl Replay {
 
     // Called under the recorder lock. Copies chunk references and two short
     // tails. The save worker walks the packets later, without the lock.
+    // When the writer is stalled, the previous snapshot can keep a full
+    // ring's worth of old packets alive. Check before taking another owner.
+    pub(crate) fn snapshot_for_save(&self, queued: bool) -> Result<Snapshot, String> {
+        if queued && self.retained_bytes() > self.limit {
+            return Err("Replay memory limit reached. Wait for the first save.".into());
+        }
+        self.snapshot()
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         if self.video.is_empty() {
             return Err("Waiting for a video keyframe".into());
@@ -636,10 +670,11 @@ impl Snapshot {
     pub(crate) fn audio_packets(&self) -> usize {
         self.sound().count()
     }
-    fn mux(&self, file: File) -> Io<()> {
+    fn mux(self, file: File) -> Io<()> {
         use std::io::{Seek, SeekFrom};
         let first = self.video.first().ok_or_else(|| invalid("Empty replay"))?;
-        let avc = Avc::from_first(&first.data, self.size)?;
+        let config = first.data.clone();
+        let avc = Avc::from_first(&config, self.size)?;
         let mut v = Track::new(self.frames(), VIDEO_HZ, first.pts)?;
         let mut a = Track::new(self.sound(), AUDIO_HZ, first.pts)?;
         let mut out = BufWriter::with_capacity(256 * 1024, file);
@@ -655,25 +690,34 @@ impl Snapshot {
         out.write_all(b"mdat")?;
         out.write_all(&[0; 8])?;
         let mut pos = mdat + 16;
-        let mut frames = self.frames().peekable();
-        let mut samples = self.sound().peekable();
-        while frames.peek().is_some() || samples.peek().is_some() {
-            if frames
+        let (start, end) = (self.video_start(), self.video_end());
+        let mut frames = PacketCursor::new(self.video);
+        let mut samples = PacketCursor::new(self.audio);
+        while samples.peek().is_some_and(|p| p.pts < start) {
+            samples.advance();
+        }
+        loop {
+            let sound = samples.peek().filter(|p| p.pts < end);
+            if let Some(frame) = frames
                 .peek()
-                .is_some_and(|p| samples.peek().is_none_or(|q| p.pts <= q.pts))
+                .filter(|p| sound.is_none_or(|q| p.pts <= q.pts))
             {
-                let size = avc.sample(&mut out, frames.next().unwrap())?;
+                let size = avc.sample(&mut out, frame)?;
                 v.samples.push((pos, size));
                 pos += u64::from(size);
-            } else {
-                let sample = samples.next().unwrap();
+                frames.advance();
+            } else if let Some(sample) = sound {
                 let size =
                     u32::try_from(sample.data.len()).map_err(|_| invalid("Large AAC sample"))?;
                 out.write_all(&sample.data)?;
                 a.samples.push((pos, size));
                 pos += u64::from(size);
+                samples.advance();
+            } else {
+                break;
             }
         }
+        drop((frames, samples));
         let mut meta = Boxes::default();
         meta.atom(b"moov", |b| {
             b.atom(b"mvhd", |b| {
@@ -692,6 +736,7 @@ impl Snapshot {
                 b.track(&a, None);
             }
         });
+        drop(config);
         out.write_all(&meta.0)?;
         out.seek(SeekFrom::Start(mdat + 8))?;
         out.write_all(&(pos - mdat).to_be_bytes())?;
@@ -699,7 +744,7 @@ impl Snapshot {
         out.get_ref().sync_all()
     }
 
-    pub fn write_mp4(&self, path: &Path) -> Result<(), String> {
+    pub fn write_mp4(self, path: &Path) -> Result<(), String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let tmp = path.with_file_name(format!(
             ".clip-{}-{}.tmp",
@@ -759,6 +804,38 @@ mod tests {
             640,
             480,
         );
+    }
+
+    #[test]
+    fn stalled_save_cannot_pin_another_full_ring() {
+        let mut r = Replay::new(30, KEY.len());
+        push(&mut r, 0, true);
+        let stalled = r.snapshot_for_save(false).unwrap();
+        assert!(r.snapshot_for_save(true).is_ok());
+        push(&mut r, 1, true);
+        assert!(r.snapshot_for_save(true).is_err());
+        for n in 2..40 {
+            push(&mut r, n, true);
+            assert!(r.retained_bytes() <= 2 * r.limit);
+        }
+        drop(stalled);
+        assert!(r.snapshot_for_save(true).is_ok());
+    }
+
+    #[test]
+    fn writer_releases_evicted_chunks_while_writing() {
+        let mut r = Replay::new(30, 4096);
+        for n in 0..4 {
+            push(&mut r, n, n % 2 == 0);
+        }
+        let mut cursor = PacketCursor::new(r.snapshot().unwrap().video);
+        r.reset();
+        let chunk = KEY.len() + DELTA.len();
+        for left in [2, 1, 1, 0] {
+            cursor.advance();
+            assert_eq!(r.retained_bytes(), chunk * left);
+        }
+        assert!(cursor.peek().is_none());
     }
 
     #[test]

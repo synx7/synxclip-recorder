@@ -4,7 +4,7 @@
 
 ![Working set and CPU time per second for the two recorders](replay-buffer.svg)
 
-Both recorders saved **60 FPS** in all three runs. In this 1080p window capture test, synxclip used **62% less CPU time** and **56% less RAM** by median working set. These are recorder measurements on one PC. We did not measure in-game FPS.
+Both recorders saved **60 FPS** in all three runs. In this 1080p window capture test, synxclip v0.1.12 used less CPU time and **56% less RAM** by median working set. Both apps started in the tray. Opening Moments can substantially increase memory use, even after the window closes. These are recorder measurements on one PC. We did not measure in-game FPS.
 
 ## Results by run
 
@@ -17,7 +17,7 @@ Both recorders saved **60 FPS** in all three runs. In this 1080p window capture 
 | 5 | OBS Replay Buffer | 278.8 | 65.6 | 60.0 | 1725 | 43 | 28.757 |
 | 6 | OBS Replay Buffer | 278.8 | 89.8 | 60.0 | 1731 | 48 | 28.885 |
 
-CPU time varied from 7.0 to 33.6 ms/s for synxclip and 65.6 to 89.8 ms/s for OBS. Memory varied by less than 2 MiB per app. We sampled while buffering, before saving. Both apps trim to keyframes, and the OBS file duration includes silent audio.
+CPU time varied from 7.0 to 33.6 ms/s for synxclip and 65.6 to 89.8 ms/s for OBS. The process CPU time counter advanced in 15.625 ms steps on this PC. Given that resolution and the variation between runs, the data support the direction of the difference but a precise percentage would be misleading. Memory varied by less than 2 MiB per app. We sampled while buffering, before saving. Both apps trim to keyframes, and the OBS file duration includes silent audio.
 
 ### What changed since the [55.9 FPS test](https://github.com/synx7/synxclip-recorder/blob/9361c6f/docs/benchmark.md)?
 

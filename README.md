@@ -1,6 +1,6 @@
 # synxclip
 
-**62% less CPU time and 56% less RAM than OBS Replay Buffer** in our [1080p benchmark](docs/benchmark.md). Both saved **60 FPS**.
+In our [1080p benchmark](docs/benchmark.md), synxclip v0.1.12 used less CPU time and **56% less RAM** than OBS Replay Buffer with both apps started in the tray. Both saved **60 FPS**.
 
 Press **Alt+F10** to save up to the last 30 seconds of gameplay. Watch and trim your clips in Moments.
 

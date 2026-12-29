@@ -363,7 +363,7 @@ impl Settings {
             if !path.is_absolute() || self.disabled_games.iter().any(|g| same_game(g, path)) {
                 continue;
             }
-            if !self.enabled_games().any(|g| same_game(g, path)) {
+            if !self.records(path) {
                 self.set_game(path.clone(), true);
                 changed = true;
             }
@@ -381,6 +381,22 @@ impl Settings {
         std::iter::once(&self.game)
             .chain(&self.other_games)
             .filter(|p| p.is_absolute() && !self.disabled_games.iter().any(|d| same_game(d, p)))
+    }
+    /// Whether `path` may be captured. Checks each list once.
+    pub fn records(&self, path: &std::path::Path) -> bool {
+        !self.disabled_games.iter().any(|d| same_game(d, path))
+            && std::iter::once(&self.game)
+                .chain(&self.other_games)
+                .any(|p| p.is_absolute() && same_game(p, path))
+    }
+    /// Case-insensitive identity with the same rules as `same_game`.
+    pub fn game_key(path: &std::path::Path) -> std::ffi::OsString {
+        let mut key = std::ffi::OsString::with_capacity(path.as_os_str().len() + 1);
+        for part in path.components() {
+            key.push(part.as_os_str().to_ascii_lowercase());
+            key.push("\0");
+        }
+        key
     }
     pub fn games(&self) -> impl Iterator<Item = &PathBuf> {
         self.enabled_games().chain(&self.disabled_games)
@@ -721,4 +737,21 @@ fn preview_requires_a_selected_game_and_respects_opt_out() {
     cfg.hide_idle_preview = false;
     cfg.set_game(game, false);
     assert!(!cfg.preview_allowed());
+}
+
+#[test]
+fn game_lookup_respects_disabled_paths_and_case() {
+    let path = PathBuf::from(r"C:\Games\Test.exe");
+    let other = PathBuf::from("c:/games/./TEST.exe");
+    let mut cfg = Settings {
+        game: path.clone(),
+        ..Default::default()
+    };
+    assert!(same_game(&path, &other));
+    assert_eq!(Settings::game_key(&path), Settings::game_key(&other));
+    assert!(cfg.records(&other));
+    cfg.disabled_games.push(other);
+    assert!(!cfg.records(&path));
+    assert!(!cfg.include_detected([&path]));
+    assert_eq!(cfg.enabled_games().count(), 0);
 }

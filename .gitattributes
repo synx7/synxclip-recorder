@@ -3,3 +3,4 @@
 *.ico binary
 *.ttf binary
 *.png binary
+scripts/rune-release-device.diff text eol=lf

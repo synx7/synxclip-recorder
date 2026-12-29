@@ -157,9 +157,12 @@ extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
     if !ptr.is_null()
         && pitch >= 640 * 4
         && let Ok(mut slot) = c.preview.try_lock()
-        && slot.is_none()
     {
-        let mut bytes = Vec::with_capacity(640 * 360 * 4);
+        let notify = slot.is_none();
+        let mut bytes = slot
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(640 * 360 * 4));
+        bytes.clear();
         for y in 0..360 {
             // SAFETY: held by the native Map/Unmap pair for the callback.
             bytes.extend_from_slice(unsafe {
@@ -168,7 +171,7 @@ extern "C" fn preview(ctx: *mut c_void, ptr: *const u8, pitch: u32) -> i32 {
         }
         *slot = Some(bytes);
         drop(slot);
-        if let Some(ready) = c.preview_ready.get() {
+        if notify && let Some(ready) = c.preview_ready.get() {
             ready();
         }
     }
@@ -394,7 +397,13 @@ impl Session {
         self.ctx.replay.lock().unwrap().snapshot()
     }
     pub fn pending_save(&self) -> Result<impl FnOnce() -> Snapshot + Send + use<>, String> {
-        let saved = self.snapshot()?;
+        self.prepare_save(false)
+    }
+    pub fn prepare_save(
+        &self,
+        queued: bool,
+    ) -> Result<impl FnOnce() -> Snapshot + Send + use<>, String> {
+        let saved = self.ctx.replay.lock().unwrap().snapshot_for_save(queued)?;
         let ctx = self.ctx.clone();
         Ok(move || ctx.finish_save(saved, Duration::from_millis(200)))
     }
@@ -583,4 +592,29 @@ fn save_wait_is_bounded_and_skipped_when_audio_is_closed() {
     });
     c.finish_save(snapshot(), Duration::from_secs(20));
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn preview_keeps_latest_frame_but_only_notifies_once() {
+    let c = Context::new(&Settings::default(), 0);
+    c.preview_fps.store(30, Ordering::Relaxed);
+    let count = Arc::new(AtomicU64::default());
+    let signal = count.clone();
+    assert!(
+        c.preview_ready
+            .set(Box::new(move || {
+                signal.fetch_add(1, Ordering::Relaxed);
+            }))
+            .is_ok()
+    );
+    for color in [17, 63] {
+        let pixels = vec![color; 640 * 360 * 4];
+        preview(
+            std::ptr::from_ref(&c).cast_mut().cast(),
+            pixels.as_ptr(),
+            640 * 4,
+        );
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(c.preview.lock().unwrap().as_ref().unwrap()[0], 63);
 }

@@ -184,7 +184,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
             // EnumWindows calls synchronously, with the Search borrowed by windows().
             let search = &mut *(data as *mut Search<'_>);
             if let Some(cfg) = search.filter {
-                if cfg.enabled_games().any(|g| same_path(g, &path)) {
+                if cfg.records(&path) {
                     search.results.push((hwnd as usize, path));
                     return 0;
                 }

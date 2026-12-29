@@ -173,7 +173,7 @@ fn main() {
         })
         .keep_running()
         .release_gpu_when_closed()
-        .release_gpu_when_minimized(Duration::from_secs(5));
+        .release_gpu_when_minimized(Duration::from_secs(30));
     let refresh = app.handle();
     app = app.on_window(move |_| {
         let callback = refresh.clone();

@@ -1,0 +1,142 @@
+--- a/crates/rune-media-surface/src/native_surface/windows/device.rs
++++ b/crates/rune-media-surface/src/native_surface/windows/device.rs
+@@ -61,6 +61,15 @@
+     }
+ }
+
++/// Forgets `device` once the last window that drew with it lets it go cleanly.
++pub(crate) fn release_closed_device(device: usize) {
++    let closed = {
++        let mut slot = crate::native_surface::lock::lock(&DEVICE);
++        if slot.as_ref().is_some_and(|d| rune_gpu::win_com::DxWrapper::as_raw(d) as usize == device) { slot.take() } else { None }
++    };
++    drop(closed);
++}
++
+ /// Counts the windows' D3D12 devices Rune made: it moves when one replaces a lost one, so what
+ /// was opened on the old device (a decoder's textures and fences) is opened again.
+ static GENERATION: AtomicU64 = AtomicU64::new(0);
+--- a/crates/rune-media-surface/src/native_surface/windows.rs
++++ b/crates/rune-media-surface/src/native_surface/windows.rs
+@@ -35,7 +35,7 @@
+ pub use device::{
+     DecodedPlanes, VideoFences, device_generation, presenting_device, wait_presenting_device,
+ };
+-pub(crate) use device::{PendingAdapterNotify, note_adapter, release_decoded, release_removed_device};
++pub(crate) use device::{PendingAdapterNotify, note_adapter, release_closed_device, release_decoded, release_removed_device};
+ pub use shared::SharedTexture;
+
+ use super::*;
+--- a/crates/rune-media-surface/src/native_surface/mod.rs
++++ b/crates/rune-media-surface/src/native_surface/mod.rs
+@@ -799,6 +799,32 @@
+     let _ = REMOVED_DEVICE_HOOK.get_or_init(|| hook);
+ }
+
++#[cfg(target_os = "windows")]
++static CLOSED_DEVICE_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
++
++#[cfg(target_os = "windows")]
++#[doc(hidden)]
++pub fn register_closed_device_hook(hook: fn(usize)) {
++    let _ = CLOSED_DEVICE_HOOK.get_or_init(|| hook);
++}
++
++/// Raw identity of `device`, for [`release_closed_device`] after the device itself drops.
++#[cfg(target_os = "windows")]
++#[doc(hidden)]
++pub fn device_identity(device: &rune_gpu::Device) -> Option<usize> {
++    device.try_raw_d3d12_device().map(|d| rune_gpu::win_com::DxWrapper::as_raw(d) as usize)
++}
++
++/// Lets go of a healthy device after its last window released it.
++#[cfg(target_os = "windows")]
++#[doc(hidden)]
++pub fn release_closed_device(device: usize) {
++    if let Some(&hook) = CLOSED_DEVICE_HOOK.get() {
++        hook(device);
++    }
++    windows::release_closed_device(device);
++}
++
+ /// Lets go of a removed D3D12 device that video decoding still holds (the last window's, and
+ /// the decoders' D3D11 device on it), so a new device can be made on its adapter: D3D12 gives
+ /// a process one device per adapter, and the removed one again while anything holds it. Rune
+--- a/crates/rune-media-av/src/video/windows/gpu.rs
++++ b/crates/rune-media-av/src/video/windows/gpu.rs
+@@ -43,6 +43,7 @@
+ /// or the adapter can't make one (decoding then runs on the CPU).
+ pub(super) fn device() -> Result<Arc<Device>, String> {
+     crate::native_surface::register_removed_device_hook(release_removed_device);
++    crate::native_surface::register_closed_device_hook(release_closed_device);
+     // The generation first: a device made after this read makes the result stale at once.
+     let generation = device_generation();
+     let d3d12 = presenting_device().ok_or("no D3D12 device draws a window")?;
+@@ -86,6 +87,14 @@
+     drop(removed);
+ }
+
++fn release_closed_device(device: usize) {
++    let closed = {
++        let mut slot = lock(&DEVICE);
++        if slot.as_ref().is_some_and(|d| d.d3d12.as_raw() as usize == device) { slot.take() } else { None }
++    };
++    drop(closed);
++}
++
+ /// Rune's device was replaced since `generation`, or the one it presents with is removed.
+ pub(super) fn lost_since(generation: u64) -> bool {
+     // SAFETY: a plain query on a live device.
+--- a/crates/rune-host/src/window/host/lifecycle/close/release.rs
++++ b/crates/rune-host/src/window/host/lifecycle/close/release.rs
+@@ -117,6 +117,8 @@
+             self.parked_gpu_policy_epoch = 0;
+         }
+         self.recover_wake.disconnect();
++        #[cfg(all(target_os = "windows", feature = "native-surface"))]
++        let mut closed_device = None;
+         match self.gpu.take() {
+             Some((gpu, mut renderer)) => {
+                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+@@ -144,6 +146,10 @@
+                         self.retire.retire_now(&gpu, crate::time::now());
+                     } else {
+                         self.retire.clear();
++                        #[cfg(all(target_os = "windows", feature = "native-surface"))]
++                        if !gpu.is_lost() {
++                            closed_device = crate::native_surface::device_identity(&gpu.device);
++                        }
+                     }
+                 }
+                 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+@@ -165,6 +171,10 @@
+                 self.retire.clear();
+             }
+         }
++        #[cfg(all(target_os = "windows", feature = "native-surface"))]
++        if let Some(device) = closed_device {
++            crate::native_surface::release_closed_device(device);
++        }
+         let rt = self.app.rt_mut();
+         #[cfg(target_os = "windows")]
+         rt.set_keyboard_inset(0.0);
+--- a/crates/rune-host/src/window/host/create/surface.rs
++++ b/crates/rune-host/src/window/host/create/surface.rs
+@@ -119,7 +119,17 @@
+             } else {
+                 self.retire.retire_now(&gpu, crate::time::now());
+             }
++            #[cfg(all(target_os = "windows", feature = "native-surface"))]
++            let closed = if unshared && !gpu.is_lost() {
++                crate::native_surface::device_identity(&gpu.device)
++            } else {
++                None
++            };
+             drop(gpu);
++            #[cfg(all(target_os = "windows", feature = "native-surface"))]
++            if let Some(device) = closed {
++                crate::native_surface::release_closed_device(device);
++            }
+         } else {
+             evict_stale_gpu_pool(&self.gpu_pool, None);
+             self.retire.clear();
