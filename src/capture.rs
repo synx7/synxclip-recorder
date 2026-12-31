@@ -31,7 +31,8 @@ unsafe extern "C" {
     ) -> i32;
     fn clip_audio(
         source: i32,
-        filters: u32,
+        excluded: *const u16,
+        window: usize,
         split: i32,
         gains: extern "C" fn(*mut c_void) -> u64,
         source_now: extern "C" fn(*mut c_void) -> i32,
@@ -53,7 +54,9 @@ struct Context {
     audio_open: AtomicBool,
     audio_ready: Condvar,
     audio_source: AtomicI32,
-    filters: AtomicU8,
+    // Null-terminated executable names with an empty one last, as clip_audio
+    // expects. Changes under the `replay` lock.
+    excluded: Mutex<Arc<[u16]>>,
     split: AtomicBool,
     // One audio worker owns each encoder until clip_audio returns. Reject
     // its delayed output, including drain packets, across routing changes.
@@ -64,8 +67,12 @@ struct Context {
     preview_ready: OnceLock<Box<dyn Fn() + Send + Sync>>,
     preview: Mutex<Option<Vec<u8>>>,
 }
-fn music_filters(cfg: &Settings) -> u8 {
-    u8::from(cfg.exclude_spotify) | (u8::from(cfg.exclude_sonora) << 1)
+fn excluded_names(cfg: &Settings) -> Arc<[u16]> {
+    cfg.exclude_apps
+        .iter()
+        .flat_map(|app| app.exe.encode_utf16().chain([0]))
+        .chain([0])
+        .collect()
 }
 
 impl Context {
@@ -84,7 +91,7 @@ impl Context {
             audio_ready: Condvar::new(),
             audio_source: AtomicI32::new(source),
             split: AtomicBool::new(s.separate_audio),
-            filters: AtomicU8::new(music_filters(s)),
+            excluded: Mutex::new(excluded_names(s)),
             reset_audio: AtomicBool::new(false),
             gains: AtomicU64::new(levels(s.gains)),
             preview_fps: AtomicU8::new(0),
@@ -93,12 +100,12 @@ impl Context {
             preview: Mutex::new(None),
         }
     }
-    fn begin_audio(&self) -> (i32, u32, i32) {
+    fn begin_audio(&self) -> (i32, Arc<[u16]>, i32) {
         let _ring = self.replay.lock().unwrap();
         self.reset_audio.store(false, Ordering::Release);
         (
             self.audio_source.load(Ordering::Acquire),
-            self.filters.load(Ordering::Relaxed) as u32,
+            self.excluded.lock().unwrap().clone(),
             self.split.load(Ordering::Relaxed) as i32,
         )
     }
@@ -373,7 +380,7 @@ impl Session {
                         continue;
                     }
                     run_audio(&c.stop, || {
-                        let (selected, filters, split) = c.begin_audio();
+                        let (selected, excluded, split) = c.begin_audio();
                         if selected == 0 {
                             return 0;
                         }
@@ -381,7 +388,8 @@ impl Session {
                         let code = unsafe {
                             clip_audio(
                                 selected,
-                                filters,
+                                excluded.as_ptr(),
+                                hwnd,
                                 split,
                                 gains,
                                 audio_source,
@@ -478,13 +486,13 @@ impl Session {
         let mut ring = c.replay.lock().unwrap();
         c.gains.store(levels(cfg.gains), Ordering::Release);
         let old = c.audio_source.load(Ordering::Relaxed);
-        let filters = music_filters(cfg);
-        let changed_filter = c.filters.load(Ordering::Relaxed) != filters;
+        let excluded = excluded_names(cfg);
+        let changed_filter = *c.excluded.lock().unwrap() != excluded;
         let changed_layout = c.split.load(Ordering::Relaxed) != cfg.separate_audio;
         if (next.abs() | old.abs()) & 1 == 0 && !changed_layout {
             // A filter edit while only the microphone is armed must not
             // restart that input or throw away its buffered audio.
-            c.filters.store(filters, Ordering::Relaxed);
+            *c.excluded.lock().unwrap() = excluded.clone();
             if old == next {
                 return;
             }
@@ -494,7 +502,7 @@ impl Session {
         }
         c.reset_audio.store(true, Ordering::Release);
         c.audio_source.store(next, Ordering::Release);
-        c.filters.store(filters, Ordering::Relaxed);
+        *c.excluded.lock().unwrap() = excluded;
         c.split.store(cfg.separate_audio, Ordering::Relaxed);
         ring.set_split(cfg.separate_audio);
         // A mixed AAC packet cannot be unmixed. With separate tracks, keep
@@ -660,7 +668,7 @@ fn muting_revokes_buffered_and_delayed_mic_packets_even_after_quick_unmute() {
         session.set_audio(&cfg);
         feed(&c, 500, false);
         assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
-        assert_eq!(c.begin_audio(), (3, 0, 0));
+        assert_eq!(c.begin_audio(), (3, [0].into(), 0));
         feed(&c, 500, false);
         assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
     }
@@ -695,12 +703,13 @@ fn split_waits_for_both_tracks_and_discards_only_affected_audio() {
     push(1);
     assert!(!ctx.waiting_for_audio(1000));
     assert_eq!(session.snapshot().unwrap().audio_packets(), 2);
-    cfg.exclude_spotify = true;
-    cfg.exclude_sonora = true;
+    cfg.exclude_app("Spotify.exe", "Spotify", true);
+    cfg.exclude_app("Liner.exe", "Liner", true);
+    let names: Arc<[u16]> = "Spotify.exe\0Liner.exe\0\0".encode_utf16().collect();
     session.set_audio(&cfg);
     push(0); // stale output from the unfiltered desktop
     assert_eq!(session.snapshot().unwrap().audio_packets(), 1);
-    assert_eq!(ctx.begin_audio(), (3, 3, 1));
+    assert_eq!(ctx.begin_audio(), (3, names.clone(), 1));
     push(0);
     assert_eq!(session.snapshot().unwrap().audio_packets(), 2);
     cfg.audio = 1;
@@ -709,9 +718,9 @@ fn split_waits_for_both_tracks_and_discards_only_affected_audio() {
     cfg.separate_audio = false;
     session.set_audio(&cfg);
     assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
-    assert_eq!(ctx.begin_audio(), (1, 3, 0));
+    assert_eq!(ctx.begin_audio(), (1, names, 0));
     push(0);
-    cfg.exclude_sonora = false;
+    cfg.exclude_app("liner.exe", "", false);
     session.set_audio(&cfg);
     assert_eq!(session.snapshot().unwrap().audio_packets(), 0);
     assert_eq!(session.stats().1, 1);

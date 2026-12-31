@@ -5,6 +5,7 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <mmdeviceapi.h>
+#include <audiopolicy.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <string>
@@ -57,6 +58,35 @@ extern "C" void clip_microphone(wchar_t* out, size_t count) {
        SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName,&value)) && value.vt==VT_LPWSTR)
         wcsncpy_s(out,count,value.pwszVal,_TRUNCATE);
     PropVariantClear(&value);
+}
+
+// Processes with an audio session on the default output. No stream is opened.
+extern "C" size_t clip_audio_sessions(DWORD* pids, bool* playing, size_t limit) {
+    Apartment apt;
+    ComPtr<IMMDeviceEnumerator> devices;
+    ComPtr<IMMDevice> output;
+    ComPtr<IAudioSessionManager2> manager;
+    ComPtr<IAudioSessionEnumerator> sessions;
+    int count = 0;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices))) ||
+        FAILED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &output)) ||
+        FAILED(output->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void**>(manager.GetAddressOf()))) ||
+        FAILED(manager->GetSessionEnumerator(&sessions)) || FAILED(sessions->GetCount(&count)))
+        return 0;
+    size_t n = 0;
+    for (int i = 0; i < count && n < limit; ++i) {
+        ComPtr<IAudioSessionControl> control;
+        ComPtr<IAudioSessionControl2> session;
+        AudioSessionState state;
+        DWORD pid = 0;
+        if (SUCCEEDED(sessions->GetSession(i, &control)) && SUCCEEDED(control->GetState(&state)) &&
+            SUCCEEDED(control.As(&session)) && session->GetProcessId(&pid) == S_OK && pid) {
+            pids[n] = pid;
+            playing[n++] = state == AudioSessionStateActive;
+        }
+    }
+    return n;
 }
 
 // Only after confirmation in Moments or a successful opt-in trim export.

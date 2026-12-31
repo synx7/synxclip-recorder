@@ -1,5 +1,6 @@
 //! One scroll viewport. The sidebar, page layout and scroll observer share these offsets.
 use super::*;
+use crate::apps::App;
 use rune::{Drag, Key, KeyEvent, Phase};
 use settings::{Close, Shortcut};
 const SCROLL: &str = "settings-scroll";
@@ -22,6 +23,8 @@ const QUALITY: [(&str, i32); 4] = [
 ];
 #[derive(Default)]
 pub(super) struct State {
+    /// The open app picker, if any.
+    pub apps: Option<Vec<App>>,
     pub active: usize,
     pub edit: Option<Edit>,
     key_error: Option<&'static str>,
@@ -536,6 +539,166 @@ fn set_auto(s: &mut Model, on: bool) {
         s.changed()
     }
 }
+/// Removes an app from the list, or adds it.
+fn exclude(s: &mut Model, exe: &str, name: &str, on: bool) {
+    if s.draft.exclude_app(exe, name, on) {
+        s.changed();
+    } else {
+        s.message = if Settings::can_exclude(exe) {
+            "Remove an excluded app before you add another.".into()
+        } else {
+            "Windows Explorer starts most apps, so its sound cannot be excluded.".into()
+        };
+    }
+}
+fn excluded_apps(d: &Settings) -> El {
+    const SHOWN: usize = 4;
+    let pill = |key: &str, label: &str, f: Box<dyn Fn(&mut Model)>| {
+        press(key, label, move |s, _| f(s))
+            .h(36.)
+            .px(14.)
+            .gap(10.)
+            .radius(18.)
+            .fill(c("#1b1b1b"))
+            .hover(c("#2a2a2a"))
+    };
+    let mut line = row().h(44.).center_y().gap(8.);
+    for app in d.exclude_apps.iter().take(SHOWN) {
+        let exe = app.exe.clone();
+        line = line.child(
+            pill(
+                &format!("remove-{}", app.exe),
+                &format!("Stop excluding {}", app.name),
+                Box::new(move |s| exclude(s, &exe, "", false)),
+            )
+            .child(txt(&app.name, 16., WHITE).max_w(130.).truncate())
+            .child(txt("×", 16., GREY)),
+        );
+    }
+    let label = match d.exclude_apps.len() {
+        0 => "Choose apps".into(),
+        n if n > SHOWN => format!("{} more", n - SHOWN),
+        _ => "Edit".into(),
+    };
+    line.child(
+        pill("choose-apps", "Choose apps to exclude", Box::new(open_apps))
+            .child(txt(&label, 16., WHITE)),
+    )
+}
+fn open_apps(s: &mut Model) {
+    s.prefs.edit = None;
+    s.prefs.apps = Some(crate::apps::with_excluded(vec![], &s.draft));
+    let Some(handle) = s.handle.clone() else {
+        return;
+    };
+    let games: Vec<_> = s.draft.games().cloned().collect();
+    std::thread::spawn(move || {
+        let found = crate::apps::scan(&games);
+        handle.update(move |m, _| {
+            if m.prefs.apps.is_some() {
+                m.prefs.apps = Some(crate::apps::with_excluded(found, &m.draft));
+            }
+        });
+    });
+}
+fn app_picker(s: &Model, apps: &[App], w: f32, h: f32) -> El {
+    let (width, height) = (560., (h - 100.).min(620.));
+    let mut list = col()
+        .key("app-list")
+        .absolute(0., 92.)
+        .size(width, height - 92. - 76.)
+        .px(28.)
+        .scroll(ScrollSpec::default());
+    let common = apps.iter().filter(|a| a.common).count();
+    for (i, app) in apps.iter().enumerate() {
+        if i == 0 || i == common {
+            let title = if app.common {
+                "Most used"
+            } else {
+                "Other apps on this PC"
+            };
+            list = list.child(
+                row()
+                    .h(34.)
+                    .pt(if i == 0 { 0. } else { 8. })
+                    .center_y()
+                    .child(txt(title, 14., DIM)),
+            );
+        }
+        let on = s.draft.excludes(&app.exe);
+        let same_name = apps.iter().filter(|a| a.name == app.name).count() > 1;
+        let (exe, name) = (app.exe.clone(), app.name.clone());
+        list = list.child(
+            press(&format!("app-{}", app.exe), &app.name, move |s, _| {
+                exclude(s, &exe, &name, !on)
+            })
+            .role("switch")
+            .checked(on)
+            .w(width - 56.)
+            .h(44.)
+            .gap(12.)
+            .child(
+                txt(&app.name, 17., if on { WHITE } else { "#bcbcbc" })
+                    .max_w(300.)
+                    .truncate(),
+            )
+            .child(txt(if app.playing { "Playing now" } else { "" }, 13., GREY))
+            .child(txt(if same_name { &app.exe } else { "" }, 13., DIM))
+            .child(el().grow(1.))
+            .child(flag(on)),
+        );
+    }
+    let card = el()
+        .key("app-picker")
+        .role("dialog")
+        .label("Exclude apps from clips")
+        .absolute((w - width) * 0.5, 45. + (h - 45. - height) * 0.5)
+        .size(width, height)
+        .radius(18.)
+        .fill(c("#171717"))
+        .modal(true, |s: &mut Model| s.prefs.apps = None)
+        .child(display("Exclude apps from clips", 22., WHITE).absolute(28., 24.))
+        .child(txt("You still hear them while you play.", 14., GREY).absolute(28., 58.))
+        .child(list)
+        .child(
+            link("browse-app", "Browse for an app", true, 14., |_, tx| {
+                tx.open_file(
+                    rune::FileDialogOptions {
+                        title: "Choose an app to exclude".into(),
+                        filters: vec![("Apps".into(), vec!["exe".into()])],
+                        add_to_recent: false,
+                        ..Default::default()
+                    },
+                    |s: &mut Model, result, _| match result {
+                        Ok(Some(path)) => add_app(s, &path),
+                        Ok(None) => {}
+                        Err(e) => s.message = e.to_string(),
+                    },
+                );
+            })
+            .absolute(28., height - 57.),
+        )
+        .child(
+            library::button("close-apps", "Done", 96., true, |s| s.prefs.apps = None)
+                .h(44.)
+                .absolute(width - 124., height - 60.),
+        );
+    el().absolute(0., 0.)
+        .size(w, h)
+        .child(
+            el().absolute(0., 0.)
+                .size(w, h)
+                .fill(Color::BLACK.alpha(0.6)),
+        )
+        .child(card)
+}
+fn add_app(s: &mut Model, path: &std::path::Path) {
+    let app = App::new(path, false);
+    exclude(s, &app.exe, &app.name, true);
+    if let Some(apps) = s.prefs.apps.take() {
+        s.prefs.apps = Some(crate::apps::with_excluded(apps, &s.draft));
+    }
+}
 fn audio(s: &Model) -> El {
     let d = &s.draft;
     let mut panel = el().child(label("Audio", 0., 10.));
@@ -555,13 +718,15 @@ fn audio(s: &Model) -> El {
         .size(TRACK, 40.)
         .child(txt(name, 18., if enabled { WHITE } else { "#626262" }));
         if i == 0 {
-            let source = match (d.exclude_spotify, d.exclude_sonora) {
-                (false, false) => "All system output",
-                (true, false) => "Apps except Spotify",
-                (false, true) => "Apps except Sonora",
-                (true, true) => "Apps except Spotify and Sonora",
+            let source = match d.exclude_apps.as_slice() {
+                [] => "All system output".into(),
+                [app] => format!("Apps except {}", app.name),
+                [a, b] => format!("Apps except {} and {}", a.name, b.name),
+                [app, rest @ ..] => {
+                    format!("Apps except {} and {} others", app.name, rest.len())
+                }
             };
-            line = line.child(el().w(12.)).child(txt(source, 14., DIM));
+            line = line.child(el().w(12.)).child(txt(&source, 14., DIM));
         }
         if i == 1 {
             line = line.child(el().w(12.)).child(txt(
@@ -627,21 +792,9 @@ fn audio(s: &Model) -> El {
             270.,
         ))
         .child(label("Exclude from desktop audio", 0., 312.))
-        .child(
-            row()
-                .absolute(0., 331.)
-                .gap(32.)
-                .child(option("Exclude Spotify", d.exclude_spotify, |s| {
-                    s.draft.exclude_spotify = !s.draft.exclude_spotify;
-                    s.changed()
-                }))
-                .child(option("Exclude Sonora", d.exclude_sonora, |s| {
-                    s.draft.exclude_sonora = !s.draft.exclude_sonora;
-                    s.changed()
-                })),
-        )
+        .child(excluded_apps(d).absolute(0., 331.))
         .child(label(
-            "Keep listening while you record. Browser tabs stay audible in clips. Requires Windows build 20348 or later.",
+            "You still hear these apps. To leave out music in a browser tab, exclude the browser. Requires Windows build 20348 or later.",
             0.,
             381.,
         ))
@@ -1132,11 +1285,16 @@ pub(super) fn view(s: &Model, w: f32, h: f32) -> El {
             tx.live_only();
         })
         .child(block(6., 0., 2., thumb, 1., "#484848").live_offset(&s.scroll_thumb));
-    el().key("settings-page")
+    let page = el()
+        .key("settings-page")
         .size(w, h)
         .child(scroll)
         .child(nav)
-        .child(bar)
+        .child(bar);
+    match &s.prefs.apps {
+        Some(apps) => page.child(app_picker(s, apps, w, h)),
+        None => page,
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1265,21 +1423,30 @@ mod tests {
             assert_eq!(Settings::load().audio, 1);
             // The audio options also reach the engine and the profile while a
             // video edit is pending.
-            let flags = |s: &Settings| [s.exclude_spotify, s.exclude_sonora, s.separate_audio];
-            let names = ["Exclude Spotify", "Exclude Sonora", "Separate audio tracks"];
-            let mut expected = [false; 3];
-            assert_eq!(flags(&Settings::load()), expected);
-            for on in [true, false] {
-                for (i, name) in names.into_iter().enumerate() {
-                    click(&mut rt, name);
-                    expected[i] = on;
-                    assert!(
-                        matches!(rx.try_recv(), Ok(Command::Apply(s)) if flags(&s) == expected && s.audio == 1 && s.fps == 60),
-                        "{name} {on}"
-                    );
-                    assert_eq!(flags(&Settings::load()), expected, "{name} {on}");
-                }
-            }
+            let toggle = |rt: &mut Runtime<Model>, name: &str, excluded: &[&str]| {
+                click(rt, name);
+                let exes = |s: &Settings| -> Vec<_> {
+                    s.exclude_apps.iter().map(|a| a.exe.clone()).collect()
+                };
+                let Ok(Command::Apply(s)) = rx.try_recv() else {
+                    panic!("{name} did not reach the recorder");
+                };
+                assert_eq!((s.audio, s.fps), (1, 60));
+                assert_eq!(exes(&s), excluded, "{name}");
+                assert_eq!(exes(&Settings::load()), excluded, "{name}");
+                s.separate_audio
+            };
+            assert!(toggle(&mut rt, "Separate audio tracks", &[]));
+            assert!(!toggle(&mut rt, "Separate audio tracks", &[]));
+            click(&mut rt, "choose-apps");
+            toggle(&mut rt, "app-Spotify.exe", &["Spotify.exe"]);
+            toggle(&mut rt, "app-Liner.exe", &["Spotify.exe", "Liner.exe"]);
+            toggle(&mut rt, "app-Spotify.exe", &["Liner.exe"]);
+            // The page behind the picker does not react.
+            assert!(rx.try_recv().is_err());
+            click(&mut rt, "close-apps");
+            assert!(rt.state.prefs.apps.is_none());
+            toggle(&mut rt, "remove-Liner.exe", &[]);
             // Recovering the previous profile must never resurrect a live mic.
             fs::write(settings::root().join("settings.json"), b"{").unwrap();
             assert_eq!(Settings::load().audio, 1);
@@ -1332,7 +1499,7 @@ mod tests {
                 assert_eq!(rt.find("nav-App").unwrap().1, 348.);
                 if i == 2 {
                     let end = rt.presented("section-Keys").unwrap().0[1];
-                    for key in ["Exclude Spotify", "Exclude Sonora", "Separate audio tracks"] {
+                    for key in ["choose-apps", "Separate audio tracks"] {
                         let (x, y) = rt.find(key).unwrap();
                         assert!(x > 0. && x < w && y > 88. && y < h.min(end), "{key} at {y}");
                     }

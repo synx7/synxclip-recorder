@@ -179,6 +179,48 @@ fn retry_grace_resets_when_the_game_returns() {
     }
 }
 
+/// Limits how often an unknown full screen app starts a catalog scan. Windows
+/// can take a few seconds to recognize a game that runs for the first time.
+#[derive(Default)]
+struct Lookup {
+    tries: std::collections::HashMap<std::path::PathBuf, u8>,
+    last: Option<std::time::Instant>,
+}
+impl Lookup {
+    fn due(&mut self, path: &std::path::Path, now: std::time::Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+        {
+            return false;
+        }
+        let tries = self.tries.entry(path.into()).or_default();
+        if *tries == 3 {
+            return false;
+        }
+        *tries += 1;
+        self.last = Some(now);
+        true
+    }
+}
+#[test]
+fn unknown_apps_are_looked_up_a_few_times() {
+    let t = std::time::Instant::now();
+    let mut lookup = Lookup::default();
+    let (a, b) = (std::path::Path::new("a"), std::path::Path::new("b"));
+    for (path, second, due) in [
+        (a, 0, true),
+        (a, 1, false),
+        (b, 2, false),
+        (a, 4, true),
+        (a, 8, true),
+        (a, 12, false),
+        (b, 12, true),
+    ] {
+        assert_eq!(lookup.due(path, t + Duration::from_secs(second)), due);
+    }
+}
+
 fn target_allowed(cfg: &Settings, target: &std::path::Path) -> bool {
     cfg.desktop || cfg.records(target)
 }
@@ -209,6 +251,15 @@ pub fn run(
     let directory = settings::clips();
     run_in(ui, rx, tx, cfg, directory, discover_later, indicator);
 }
+fn scan_games(tx: Sender<Command>) {
+    thread::spawn(move || {
+        let paths = crate::catalog::scan(None)
+            .into_iter()
+            .map(|g| g.path)
+            .collect();
+        let _ = tx.send(Command::Detected(paths));
+    });
+}
 fn run_in(
     ui: AppHandle<Model>,
     rx: Receiver<Command>,
@@ -223,15 +274,9 @@ fn run_in(
     let mut initial_discovery =
         (discover_later && !startup && !cfg.manual_start && !cfg.desktop).then(|| cfg.clone());
     if discover_later && !cfg.desktop {
-        let notify = tx.clone();
-        thread::spawn(move || {
-            let paths = crate::catalog::scan(None)
-                .into_iter()
-                .map(|g| g.path)
-                .collect();
-            let _ = notify.send(Command::Detected(paths));
-        });
+        scan_games(tx.clone());
     }
+    let mut lookup = Lookup::default();
     let mut state = Status::default();
     let mut armed = startup.then_some(cfg);
     if startup {
@@ -258,33 +303,36 @@ fn run_in(
     let preview_queued = Arc::new(AtomicBool::new(false));
     let mut last_check = std::time::Instant::now();
     loop {
-        let cmd =
-            if session.is_some() || (demand.preview && preview_cfg.is_some()) || armed.is_some() {
-                match rx.recv_timeout(if resume_at.is_some() {
-                    Duration::from_secs(1)
-                } else if session.is_none() && idle.is_none() && state.hook && !retry {
-                    // Foreground changes wake the worker immediately. Keep a fallback
-                    // for games opened in the background or before their title exists.
-                    Duration::from_secs(4)
-                } else if demand.wants(state.source())
-                    && ui.is_visible()
-                    && ui.is_minimized() != Some(true)
-                    && (!state.target.as_os_str().is_empty() || idle.is_some())
-                {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(1)
-                }) {
-                    Ok(c) => Some(c),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                }
+        let cmd = if session.is_some()
+            || (demand.preview && preview_cfg.is_some())
+            || armed.is_some()
+            || initial_discovery.is_some()
+        {
+            match rx.recv_timeout(if resume_at.is_some() {
+                Duration::from_secs(1)
+            } else if session.is_none() && idle.is_none() && state.hook && !retry {
+                // Foreground changes wake the worker immediately. Keep a fallback
+                // for games opened in the background or before their title exists.
+                Duration::from_secs(4)
+            } else if demand.wants(state.source())
+                && ui.is_visible()
+                && ui.is_minimized() != Some(true)
+                && (!state.target.as_os_str().is_empty() || idle.is_some())
+            {
+                Duration::from_millis(500)
             } else {
-                match rx.recv() {
-                    Ok(c) => Some(c),
-                    Err(_) => break,
-                }
-            };
+                Duration::from_secs(1)
+            }) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+            }
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        };
         // A frame wakes the worker only when the one-slot mailbox goes from
         // empty to full. Do not re-query the game process on every video frame.
         if matches!(cmd, Some(Command::FrameReady)) {
@@ -309,6 +357,7 @@ fn run_in(
         last_check = std::time::Instant::now();
         // Some games acquire their title just after the foreground event.
         retry = matches!(cmd, Some(Command::Foreground));
+        let look = discover_later && matches!(cmd, None | Some(Command::Foreground));
         let mut discover = cmd.is_none() && session.is_none() && armed.is_some();
         match cmd {
             Some(Command::Quit) => break,
@@ -347,12 +396,13 @@ fn run_in(
                 {
                     discover = session.is_none();
                 }
-                if let Some(mut pending) = initial_discovery.take()
+                // Until a scan finds the first game, keep waiting for one.
+                if let Some(pending) = initial_discovery.as_mut()
                     && pending.include_detected(&paths)
                     && pending.auto
                     && armed.is_none()
                 {
-                    armed = Some(pending);
+                    armed = initial_discovery.take();
                     idle = None;
                     state.preview_target.clear();
                     discover = true;
@@ -597,6 +647,20 @@ fn run_in(
                     fallback = None;
                     armed = None;
                 }
+            }
+        }
+        if look
+            && session.is_none()
+            && let Some(path) = windows::fullscreen_app()
+            && !armed
+                .as_ref()
+                .is_some_and(|cfg| cfg.games().any(|g| windows::same_path(g, &path)))
+            && lookup.due(&path, std::time::Instant::now())
+        {
+            if crate::catalog::is_game(&path) {
+                let _ = tx.send(Command::Detected(vec![path]));
+            } else {
+                scan_games(tx.clone());
             }
         }
         if session.is_none() {
@@ -894,4 +958,115 @@ fn sequential_and_overlapping_background_saves() {
                 .success()
         );
     }
+}
+
+/// Child process for the test below. Its window stays behind all others and
+/// never takes focus.
+#[test]
+#[ignore = "started by a_game_missing_from_every_launcher_is_recorded"]
+fn game_window() {
+    use windows_sys::{
+        Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*},
+        core::w,
+    };
+    let null = std::ptr::null_mut();
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("VALORANT  "),
+            WS_POPUP,
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        for i in 0..900u32 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            let (dc, brush) = (GetDC(hwnd), CreateSolidBrush(0x402000 + i % 200));
+            let mut area = Default::default();
+            GetClientRect(hwnd, &mut area);
+            FillRect(dc, &area, brush);
+            DeleteObject(brush);
+            ReleaseDC(hwnd, dc);
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+}
+#[test]
+#[ignore = "Windows hardware encoder and desktop required"]
+fn a_game_missing_from_every_launcher_is_recorded() {
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join(format!("target/unlisted-{}", std::process::id()));
+    let game = dir.join("ShooterGame/Binaries/Win64/VALORANT-Win64-Shipping.exe");
+    let output = dir.join("clips");
+    std::fs::create_dir_all(game.parent().unwrap()).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &game).unwrap();
+    let mut child = std::process::Command::new(&game)
+        .args(["engine::game_window", "--exact", "--ignored"])
+        .spawn()
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let app = rune::AppSpec::without_init("Smoke", (1280., 800.), crate::ui::view)
+        .with_state(Model::new(tx.clone(), Settings::default()))
+        .windowless();
+    let (ui, cmd, clips) = (app.handle(), tx.clone(), output.clone());
+    let (changes, indicators) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_in(ui, rx, cmd, Settings::default(), clips, true, |state| {
+            let _ = changes.send(state);
+        })
+    });
+    let wait = |wanted| {
+        while indicators.recv_timeout(Duration::from_secs(10)).unwrap() != wanted {}
+    };
+    wait(ReplayIndicator::Waiting);
+    let mut only = Settings::default();
+    only.set_game(game.clone(), true);
+    let started = std::time::Instant::now();
+    let hwnd = loop {
+        if let Some((hwnd, _)) = windows::find(&only) {
+            break hwnd;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "no game window");
+        thread::sleep(Duration::from_millis(50));
+    };
+    // The engine asks this about the foreground window, which a test must not
+    // take from the user.
+    let found = windows::covering_app(hwnd).unwrap();
+    assert!(windows::same_path(&found, &game) && crate::catalog::is_game(&found));
+    tx.send(Command::Detected(vec![found])).unwrap();
+    wait(ReplayIndicator::Buffering);
+    thread::sleep(Duration::from_secs(3));
+    tx.send(Command::TestHotkey).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait(ReplayIndicator::Waiting);
+    tx.send(Command::Quit).unwrap();
+    worker.join().unwrap();
+    let files: Vec<_> = std::fs::read_dir(output).unwrap().flatten().collect();
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().into_string().unwrap();
+    assert!(name.starts_with("VALORANT - Replay-"), "{name}");
+    eprintln!("{}", files[0].path().display());
 }

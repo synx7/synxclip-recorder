@@ -53,6 +53,50 @@ pub(crate) fn read(key: PCWSTR, name: PCWSTR) -> io::Result<Option<OsString>> {
     let len = buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len());
     Ok(Some(OsString::from_wide(&buffer[..len])))
 }
+/// The text value `name` of each key directly below `key`.
+pub(crate) fn read_children(key: PCWSTR, name: PCWSTR) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut root = null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &mut root) != ERROR_SUCCESS {
+            return found;
+        }
+        for index in 0.. {
+            let mut child = [0u16; 256];
+            let mut len = child.len() as u32;
+            if RegEnumKeyExW(
+                root,
+                index,
+                child.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            ) != ERROR_SUCCESS
+            {
+                break;
+            }
+            let mut value = [0u16; 2048];
+            let mut bytes = size_of_val(&value) as u32;
+            if RegGetValueW(
+                root,
+                child.as_ptr(),
+                name,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                value.as_mut_ptr().cast(),
+                &mut bytes,
+            ) == ERROR_SUCCESS
+            {
+                let len = value.iter().position(|c| *c == 0).unwrap_or(value.len());
+                found.push(String::from_utf16_lossy(&value[..len]));
+            }
+        }
+        RegCloseKey(root);
+    }
+    found
+}
 pub(crate) fn write(key: PCWSTR, name: PCWSTR, value: &std::ffi::OsStr) -> io::Result<()> {
     let data: Vec<_> = value.encode_wide().chain([0]).collect();
     check(unsafe {

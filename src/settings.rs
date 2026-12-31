@@ -114,6 +114,13 @@ fn shortcuts() -> [Shortcut; 2] {
     [Shortcut { mods: 1, vk: 121 }, Shortcut { mods: 1, vk: 120 }]
 }
 
+/// An app whose sound stays out of clips. Its executable name identifies it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExcludedApp {
+    pub exe: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
     #[serde(default)]
@@ -144,9 +151,7 @@ pub struct Settings {
     #[serde(default)]
     pub gains: [i32; 2],
     #[serde(default)]
-    pub exclude_spotify: bool,
-    #[serde(default)]
-    pub exclude_sonora: bool,
+    pub exclude_apps: Vec<ExcludedApp>,
     #[serde(default)]
     pub separate_audio: bool,
     #[serde(default)]
@@ -168,6 +173,7 @@ pub struct Settings {
     pub alternate_save_key: Option<Shortcut>,
 }
 
+const MAX_EXCLUDED: usize = 64;
 /// Bitrate of each AAC track.
 const AUDIO_KBPS: usize = 160;
 
@@ -195,8 +201,7 @@ impl Default for Settings {
             hide_idle_preview: false,
             hide_game_border: true,
             gains: [0; 2],
-            exclude_spotify: false,
-            exclude_sonora: false,
+            exclude_apps: vec![],
             separate_audio: false,
             folder: None,
             close: Close::Tray,
@@ -289,14 +294,11 @@ impl Settings {
             }
         });
         if let Ok(bytes) = bytes {
-            if let Ok(s) = serde_json::from_slice::<Self>(&bytes)
-                && s.valid()
-            {
+            if let Some(s) = Self::parse(&bytes) {
                 return s;
             }
             if let Ok(backup) = fs::read(profile.with_file_name("settings.json.bak"))
-                && let Ok(mut s) = serde_json::from_slice::<Self>(&backup)
-                && s.valid()
+                && let Some(mut s) = Self::parse(&backup)
             {
                 // The backup may predate the user's last microphone mute.
                 s.audio &= !2;
@@ -332,6 +334,48 @@ impl Settings {
             s.set_game(PathBuf::from(path), false);
         }
         s
+    }
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let profile: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let mut s = Self::deserialize(&profile).ok()?;
+        // v0.1.16 had one switch for each of these apps.
+        for (old, name) in [("exclude_spotify", "Spotify"), ("exclude_sonora", "Sonora")] {
+            if profile[old] == true {
+                s.exclude_app(&format!("{name}.exe"), name, true);
+            }
+        }
+        // Drop a damaged entry instead of rejecting the whole profile.
+        s.exclude_apps.retain(|app| Self::can_exclude(&app.exe));
+        s.exclude_apps.truncate(MAX_EXCLUDED);
+        s.valid().then_some(s)
+    }
+    /// Windows Explorer is the parent of most apps, so excluding it would
+    /// silence nearly everything.
+    pub fn can_exclude(exe: &str) -> bool {
+        !exe.is_empty()
+            && !exe.contains(['\0', '\\', '/'])
+            && !exe.eq_ignore_ascii_case("explorer.exe")
+    }
+    pub fn excludes(&self, exe: &str) -> bool {
+        self.exclude_apps
+            .iter()
+            .any(|app| app.exe.to_lowercase() == exe.to_lowercase())
+    }
+    /// False when the app cannot be added.
+    pub fn exclude_app(&mut self, exe: &str, name: &str, on: bool) -> bool {
+        if !on {
+            self.exclude_apps
+                .retain(|app| app.exe.to_lowercase() != exe.to_lowercase());
+        } else if !self.excludes(exe) {
+            if !Self::can_exclude(exe) || self.exclude_apps.len() == MAX_EXCLUDED {
+                return false;
+            }
+            self.exclude_apps.push(ExcludedApp {
+                exe: exe.into(),
+                name: name.into(),
+            });
+        }
+        true
     }
     fn valid(&self) -> bool {
         (5..=300).contains(&self.seconds)
@@ -396,8 +440,12 @@ impl Settings {
                 continue;
             }
             if !self.records(path) {
-                self.set_game(path.clone(), true);
                 changed = true;
+                if !self.follow_update(path) {
+                    self.set_game(path.clone(), true);
+                } else if !self.records(path) {
+                    continue;
+                }
             }
             if !self.auto && !self.manual_start && !self.desktop && !self.on_launch {
                 self.auto = true;
@@ -405,6 +453,24 @@ impl Settings {
             }
         }
         changed
+    }
+    /// Some games, such as Roblox, run each version from a new folder and
+    /// delete the old one. Keep one entry and the user's choice for it.
+    fn follow_update(&mut self, path: &std::path::Path) -> bool {
+        let base = |p: &std::path::Path| p.ancestors().nth(2).map(PathBuf::from);
+        let (Some(folder), Some(name)) = (base(path), path.file_name()) else {
+            return false;
+        };
+        let old = std::iter::once(&mut self.game)
+            .chain(&mut self.other_games)
+            .chain(&mut self.disabled_games)
+            .find(|old| {
+                old.file_name()
+                    .is_some_and(|old| old.eq_ignore_ascii_case(name))
+                    && base(old).is_some_and(|old| same_game(&old, &folder))
+                    && !old.exists()
+            });
+        old.map(|old| *old = path.into()).is_some()
     }
     pub fn preview_allowed(&self) -> bool {
         !self.hide_idle_preview && !self.desktop && self.game.is_absolute()
@@ -477,6 +543,18 @@ impl Settings {
         if name.eq_ignore_ascii_case("FPSAimTrainer-Win64-Shipping") {
             return "KovaaK's".into();
         }
+        if name.eq_ignore_ascii_case("RobloxPlayerBeta") {
+            return "Roblox".into();
+        }
+        if name.eq_ignore_ascii_case("cs2") {
+            return "Counter-Strike 2".into();
+        }
+        // Released Unreal Engine games end in "-<platform>-Shipping".
+        let mut parts = name.rsplitn(3, '-');
+        let name = match (parts.next(), parts.next(), parts.next()) {
+            (Some(end), _, Some(title)) if end.eq_ignore_ascii_case("shipping") => title,
+            _ => &name,
+        };
         let name: String = name
             .chars()
             .filter(|ch| ch.is_alphanumeric() || " _-".contains(*ch))
@@ -562,8 +640,7 @@ mod tests {
         draft.gains[1] = -60;
         draft.audio = 1;
         draft.recycle = false;
-        draft.exclude_spotify = true;
-        draft.exclude_sonora = true;
+        draft.exclude_app("Spotify.exe", "Spotify", true);
         draft.separate_audio = true;
         draft.folder = Some(PathBuf::from(r"C:\Clips"));
         draft.set_game(live.game.clone(), false);
@@ -571,7 +648,7 @@ mod tests {
         assert_eq!((next.fps, next.height), (60, 0));
         assert_eq!((next.audio, next.gains[1]), (1, -60));
         assert!(!next.recycle && next.folder == draft.folder);
-        assert!(next.exclude_spotify && next.exclude_sonora && next.separate_audio);
+        assert!(next.excludes("spotify.exe") && next.separate_audio);
         assert!(next.enabled_games().next().is_none());
     }
     #[test]
@@ -675,6 +752,68 @@ mod tests {
         assert_eq!(saved.disabled_games, games);
     }
     #[test]
+    fn excluded_apps_replace_the_old_switches() {
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old["exclude_spotify"] = true.into();
+        old["exclude_sonora"] = true.into();
+        old["exclude_apps"] = serde_json::json!([
+            {"exe": "SPOTIFY.exe", "name": "Spotify"},
+            {"exe": "", "name": "Damaged"},
+            {"exe": "Explorer.EXE", "name": "Windows Explorer"},
+        ]);
+        let mut s = Settings::parse(&serde_json::to_vec(&old).unwrap()).unwrap();
+        let names = |s: &Settings| -> Vec<_> {
+            s.exclude_apps.iter().map(|app| app.name.clone()).collect()
+        };
+        assert_eq!(names(&s), ["Spotify", "Sonora"]);
+        assert_eq!(
+            s,
+            Settings::parse(&serde_json::to_vec(&s).unwrap()).unwrap()
+        );
+        assert!(!s.exclude_app("explorer.exe", "Windows Explorer", true));
+        assert!(!s.exclude_app(r"C:\a.exe", "A", true));
+        assert!(s.exclude_app("SONORA.EXE", "", false));
+        assert_eq!(names(&s), ["Spotify"]);
+        for i in 0..80 {
+            assert_eq!(s.exclude_app(&format!("{i}.exe"), "App", true), i < 63);
+        }
+        assert!(s.exclude_app("Spotify.exe", "Spotify", true));
+    }
+    #[test]
+    fn updated_games_keep_one_entry_and_their_rule() {
+        let game = |version: &str| {
+            PathBuf::from(format!(
+                r"C:\missing\Versions\{version}\RobloxPlayerBeta.exe"
+            ))
+        };
+        let mut cfg = Settings::default();
+        assert!(cfg.include_detected([&game("one")]));
+        assert!(cfg.include_detected([&game("two")]));
+        assert_eq!(cfg.games().collect::<Vec<_>>(), [&game("two")]);
+        cfg.set_game(game("two"), false);
+        assert!(cfg.include_detected([&game("three")]));
+        assert_eq!(cfg.disabled_games, [game("three")]);
+        assert!(!cfg.records(&game("three")) && !cfg.auto);
+        // Another program in a sibling folder is a separate game.
+        let other = PathBuf::from(r"C:\missing\Versions\two\Other.exe");
+        assert!(cfg.include_detected([&other]));
+        assert_eq!(cfg.enabled_games().collect::<Vec<_>>(), [&other]);
+    }
+    #[test]
+    fn game_names_drop_the_engine_suffix() {
+        for (file, name) in [
+            ("VALORANT-Win64-Shipping.exe", "VALORANT"),
+            ("Marvel-WinGDK-shipping.exe", "Marvel"),
+            ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
+            ("FPSAimTrainer-Win64-Shipping.exe", "KovaaK's"),
+            ("RobloxPlayerBeta.exe", "Roblox"),
+            ("-Win64-Shipping.exe", "Game"),
+            ("Half-Life-2.exe", "Half-Life-2"),
+        ] {
+            assert_eq!(Settings::game_name(std::path::Path::new(file)), name);
+        }
+    }
+    #[test]
     fn discovery_respects_global_capture_preferences() {
         for mut cfg in [
             Settings {
@@ -701,7 +840,7 @@ mod tests {
         let old = r#"{"height":0,"desktop":false,"game":"","seconds":30,"fps":60,"kbps":12000,"speed":33,"audio":1,"startup_tray":false,"auto":false}"#;
         let s: Settings = serde_json::from_str(old).unwrap();
         assert!(s.valid());
-        assert!(!s.exclude_spotify && !s.exclude_sonora && !s.separate_audio);
+        assert!(s.exclude_apps.is_empty() && !s.separate_audio);
         assert!(
             s.hide_game_border,
             "profiles without the field should get the safe borderless default"
@@ -731,8 +870,10 @@ mod tests {
             disable_updates: true,
             hide_game_border: true,
             gains: [-60, 6],
-            exclude_spotify: true,
-            exclude_sonora: true,
+            exclude_apps: vec![ExcludedApp {
+                exe: "Liner.exe".into(),
+                name: "Liner".into(),
+            }],
             separate_audio: true,
             fps: 240,
             height: 888,

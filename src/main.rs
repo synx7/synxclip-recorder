@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod apps;
 mod cache;
 mod catalog;
 mod engine;

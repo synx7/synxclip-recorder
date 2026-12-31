@@ -93,6 +93,7 @@ impl Model {
     }
     pub fn cancel_edit(&mut self) {
         self.prefs.edit = None;
+        self.prefs.apps = None;
         self.number.clear();
         if let Some(before) = self.before_drag.take() {
             self.draft = before;
@@ -478,6 +479,7 @@ fn top(s: &Model, w: f32) -> El {
             bar = bar.child(
                 link(name, name, i == s.page, 14., move |s, tx| {
                     s.prefs.edit = None;
+                    s.prefs.apps = None;
                     if i != s.page {
                         if s.page == 0 {
                             s.library.pause();

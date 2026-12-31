@@ -4,6 +4,7 @@ use synxclip::settings::Shortcut;
 unsafe extern "C" {
     fn clip_capture_info(build: *mut u32, template: *mut u32, instance: *mut u32);
     fn clip_cover(path: *const u16, rgba: *mut u8) -> bool;
+    fn clip_audio_sessions(pids: *mut u32, playing: *mut bool, limit: usize) -> usize;
     fn clip_microphone(out: *mut u16, n: usize);
     fn clip_recycle(path: *const u16) -> bool;
     fn clip_feedback(sound: bool, notify: bool);
@@ -123,6 +124,50 @@ pub fn microphone() -> String {
         .take(50)
         .collect()
 }
+/// Apps with an audio session on the default output, and whether they play now.
+pub fn audio_apps() -> Vec<(PathBuf, bool)> {
+    let (mut pids, mut playing) = ([0; 256], [false; 256]);
+    let n = unsafe { clip_audio_sessions(pids.as_mut_ptr(), playing.as_mut_ptr(), pids.len()) };
+    pids.into_iter()
+        .zip(playing)
+        .take(n)
+        .filter_map(|(pid, playing)| Some((process_path(pid)?, playing)))
+        .collect()
+}
+/// Replaces the device at the start of a path with its drive letter.
+pub fn drive_path(path: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    ('A'..='Z').find_map(|letter| {
+        let mut device = [0u16; 256];
+        let drive = [letter as u16, ':' as u16, 0];
+        if unsafe { QueryDosDeviceW(drive.as_ptr(), device.as_mut_ptr(), 256) } == 0 {
+            return None;
+        }
+        let end = device.iter().position(|c| *c == 0)?;
+        let rest = path.strip_prefix(&String::from_utf16_lossy(&device[..end]))?;
+        rest.starts_with('\\')
+            .then(|| format!("{letter}:{rest}").into())
+    })
+}
+/// The product name that Windows shows for an executable.
+pub fn app_name(exe: &Path) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::*;
+    let mut name = [0u16; 128];
+    let mut n = name.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_BYEXENAME,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            wide(exe).as_ptr(),
+            std::ptr::null(),
+            name.as_mut_ptr(),
+            &mut n,
+        )
+    } == 0;
+    let name = String::from_utf16_lossy(&name[..(n as usize).saturating_sub(1).min(127)]);
+    let name = name.trim();
+    (found && !name.is_empty()).then(|| name.into())
+}
 pub fn space(path: &Path) -> Option<(u64, u64)> {
     let mut total = 0;
     let mut free = 0;
@@ -152,11 +197,18 @@ use windows_sys::Win32::{
 };
 
 fn executable(hwnd: HWND) -> Option<PathBuf> {
+    let mut pid = 0;
+    if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 {
+        return None;
+    }
+    process_path(pid)
+}
+/// None for this process and for processes that Windows protects.
+fn process_path(pid: u32) -> Option<PathBuf> {
+    if pid == std::process::id() {
+        return None;
+    }
     unsafe {
-        let mut pid = 0;
-        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == std::process::id() {
-            return None;
-        }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return None;
@@ -215,6 +267,39 @@ pub fn find(cfg: &synxclip::settings::Settings) -> Option<(usize, PathBuf)> {
     // EnumWindows returns windows in Z order. Keep the current session until it
     // closes, even if a different allowed game comes to the foreground.
     windows(Some(cfg)).into_iter().next()
+}
+/// The foreground app, when its window covers a whole monitor.
+pub fn fullscreen_app() -> Option<PathBuf> {
+    covering_app(unsafe { GetForegroundWindow() } as usize)
+}
+pub fn covering_app(hwnd: usize) -> Option<PathBuf> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let hwnd = hwnd as HWND;
+    unsafe {
+        let mut window = Default::default();
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hwnd.is_null()
+            || GetWindowRect(hwnd, &mut window) == 0
+            || GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) == 0
+        {
+            return None;
+        }
+        let screen = monitor.rcMonitor;
+        if window.left > screen.left
+            || window.top > screen.top
+            || window.right < screen.right
+            || window.bottom < screen.bottom
+        {
+            return None;
+        }
+        executable(hwnd)
+    }
 }
 pub use synxclip::settings::same_game as same_path;
 pub fn minimized(hwnd: usize) -> bool {

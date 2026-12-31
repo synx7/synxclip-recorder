@@ -1,12 +1,18 @@
 // Included from audio.cpp inside its anonymous namespace. Windows can exclude
 // only one tree from an endpoint mix. Instead open just the allowed renderers
-// on the default output. A new music process never gets an unfiltered window
+// on the default output. A new excluded process never gets an unfiltered window
 // while waiting for the next session scan. No subtraction or virtual driver.
 struct ProcessTree {
-    struct Node { DWORD parent; unsigned music; };
+    struct Node { DWORD parent; bool excluded; };
     std::unordered_map<DWORD, Node> nodes;
 
-    void refresh() {
+    static bool listed(const std::vector<std::wstring>& names, const wchar_t* exe) {
+        return std::any_of(names.begin(), names.end(), [&](const std::wstring& name) {
+            return CompareStringOrdinal(name.c_str(), -1, exe, -1, TRUE) == CSTR_EQUAL;
+        });
+    }
+
+    void refresh(const std::vector<std::wstring>& names) {
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == INVALID_HANDLE_VALUE) throw HRESULT_FROM_WIN32(GetLastError());
         struct Close { HANDLE h; ~Close() { CloseHandle(h); } } close{snapshot};
@@ -14,9 +20,7 @@ struct ProcessTree {
         nodes.clear();
         if (!Process32FirstW(snapshot, &e)) throw HRESULT_FROM_WIN32(GetLastError());
         do {
-            const unsigned music = !_wcsicmp(e.szExeFile, L"Spotify.exe") ? 1 :
-                                   !_wcsicmp(e.szExeFile, L"Sonora.exe") ? 2 : 0;
-            nodes.emplace(e.th32ProcessID, Node{e.th32ParentProcessID, music});
+            nodes.emplace(e.th32ProcessID, Node{e.th32ParentProcessID, listed(names, e.szExeFile)});
         } while (Process32NextW(snapshot, &e));
         if (GetLastError() != ERROR_NO_MORE_FILES) throw E_FAIL;
     }
@@ -32,14 +36,20 @@ struct ProcessTree {
         return false;
     }
 
-    std::vector<DWORD> allowed(const std::vector<DWORD>& active, unsigned mask) const {
+    // `game` is the recorded process, or 0. Launchers start games as their own
+    // children, so excluding a launcher must not silence the game.
+    std::vector<DWORD> allowed(const std::vector<DWORD>& active, DWORD game) const {
         std::vector<DWORD> result;
+        const auto recorded = nodes.find(game);
+        const bool protect = game && recorded != nodes.end() && !recorded->second.excluded;
         for (auto pid : active) {
             if (!pid || !nodes.contains(pid)) continue;
+            const bool keep = protect && contains(game, pid);
             // Capturing an ancestor would include an excluded child, too.
             bool blocked = std::any_of(nodes.begin(), nodes.end(), [&](const auto& pair) {
-                return (pair.second.music & mask) &&
-                    (contains(pair.first, pid) || contains(pid, pair.first));
+                return pair.second.excluded &&
+                    ((contains(pair.first, pid) && !(keep && contains(pair.first, game))) ||
+                     contains(pid, pair.first));
             });
             if (blocked) continue;
             if (std::any_of(result.begin(), result.end(), [&](DWORD p){ return contains(p, pid); }))
@@ -140,6 +150,8 @@ struct FilteredDesktop {
     // At most 1.5 MiB of sample queues. All inputs share the existing clock,
     // worker and desktop encoder. Only run discovery while filtering is on.
     static constexpr size_t limit = 12;
+    std::vector<std::wstring> excluded;
+    DWORD game = 0;
     ComPtr<IAudioSessionManager2> manager;
     ComPtr<SessionChange> events;
     std::wstring endpoint;
@@ -155,7 +167,7 @@ struct FilteredDesktop {
     }
     ~FilteredDesktop() { disconnect(); }
 
-    void scan(int64_t time, unsigned mask) {
+    void scan(int64_t time) {
         if (!manager || time >= device_at) {
             device_at = time + second;
             auto id = Input::default_id(false);
@@ -195,8 +207,8 @@ struct FilteredDesktop {
         std::vector<DWORD> wanted;
         if (!active.empty()) {
             ProcessTree tree;
-            tree.refresh();
-            wanted = tree.allowed(active, mask);
+            tree.refresh(excluded);
+            wanted = tree.allowed(active, game);
         }
         tree_at = time + 2 * second;
         previous = std::move(active);
@@ -211,10 +223,10 @@ struct FilteredDesktop {
         }
     }
 
-    bool read(int64_t time, int64_t origin, int64_t cursor, unsigned mask) {
+    bool read(int64_t time, int64_t origin, int64_t cursor) {
         if (time >= scan_at || (events && events->changed.exchange(false, std::memory_order_acq_rel))) {
             try {
-                scan(time, mask);
+                scan(time);
                 scan_at = time + second / 4;
             } catch (HRESULT) {
                 disconnect();

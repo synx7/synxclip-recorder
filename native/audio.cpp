@@ -298,7 +298,8 @@ int16_t mix(int16_t a, int16_t b, uint64_t levels) {
 }
 } // namespace
 
-extern "C" int clip_audio(int source, unsigned filters, int split, uint64_t (*gains)(void*), int (*source_now)(void*), void* ctx, Stop stop, Packet packet, Status status) {
+// `excluded` lists executable names, each ending in 0, with an empty name last.
+extern "C" int clip_audio(int source, const wchar_t* excluded, uintptr_t window, int split, uint64_t (*gains)(void*), int (*source_now)(void*), void* ctx, Stop stop, Packet packet, Status status) {
     if (!gains || !source_now || !stop || !packet || !source || source < -3 || source > 3) return E_INVALIDARG;
     const char* stage = "initialization";
     try {
@@ -312,7 +313,13 @@ extern "C" int clip_audio(int source, unsigned filters, int split, uint64_t (*ga
         if (dual) voice = std::make_unique<Encoder>(ctx, packet, 1);
         std::unique_ptr<Input> system, mic;
         std::unique_ptr<FilteredDesktop> filtered;
-        if (source > 0 && (inputs & 1) && filters) filtered = std::make_unique<FilteredDesktop>();
+        if (source > 0 && (inputs & 1) && excluded && *excluded) {
+            filtered = std::make_unique<FilteredDesktop>();
+            for (auto name = excluded; *name; name += wcslen(name) + 1)
+                filtered->excluded.emplace_back(name);
+            if (window != UINTPTR_MAX)
+                GetWindowThreadProcessId(reinterpret_cast<HWND>(window), &filtered->game);
+        }
         const int64_t origin = now();
         int64_t system_retry = 0, mic_retry = 0;
         int missing = -1;
@@ -337,7 +344,7 @@ extern "C" int clip_audio(int source, unsigned filters, int split, uint64_t (*ga
         };
         // Consent can change while Media Foundation initializes.
         if (source_now(ctx) != source) return 0;
-        if (filtered) filtered->read(origin, origin, 0, filters);
+        if (filtered) filtered->read(origin, origin, 0);
         else if (source > 0 && (source & 1)) update(system, false, system_retry, origin, 0);
         if (source > 0 && (source & 2) && source_now(ctx) == source)
             update(mic, true, mic_retry, origin, 0);
@@ -368,7 +375,7 @@ extern "C" int clip_audio(int source, unsigned filters, int split, uint64_t (*ga
             }
             if (source > 0 && !done) {
                 bool desktop_ok = false;
-                if (filtered) desktop_ok = filtered->read(time, origin, pos, filters);
+                if (filtered) desktop_ok = filtered->read(time, origin, pos);
                 else if (source & 1) {
                     update(system, false, system_retry, time, pos);
                     desktop_ok = bool(system);
@@ -380,7 +387,7 @@ extern "C" int clip_audio(int source, unsigned filters, int split, uint64_t (*ga
                     missing = next;
                     status(ctx, next == 3 ? "Audio devices unavailable. Retrying both inputs." :
                                 next == 2 ? "Microphone unavailable. Retrying." :
-                                next == 1 && filtered ? "Some app audio unavailable. Music filters stay on." :
+                                next == 1 && filtered ? "Some app audio unavailable. Excluded apps stay out." :
                                 next == 1 ? "System audio unavailable. Retrying." : "");
                 }
             }

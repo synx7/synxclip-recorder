@@ -315,6 +315,102 @@ fn steam(root: &Path, games: &mut Vec<Game>, wanted: Option<&AtomicBool>) {
         }
     }
 }
+/// Riot records each installed product in ProgramData.
+fn riot(metadata: &Path, games: &mut Vec<Game>, wanted: Option<&AtomicBool>) {
+    for entry in fs::read_dir(metadata).into_iter().flatten().flatten() {
+        if cancelled(wanted) {
+            return;
+        }
+        let product = entry.file_name().to_string_lossy().into_owned();
+        let (name, exe) = match product.split('.').next() {
+            Some("valorant") => (
+                "VALORANT",
+                "ShooterGame/Binaries/Win64/VALORANT-Win64-Shipping.exe",
+            ),
+            Some("league_of_legends") => ("League of Legends", "Game/League of Legends.exe"),
+            _ => continue,
+        };
+        let settings = entry
+            .path()
+            .join(format!("{product}.product_settings.yaml"));
+        let path = read(&settings).and_then(|text| {
+            let value = text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("product_install_full_path:"))?;
+            Some(Path::new(value.trim().trim_matches('"')).join(exe))
+        });
+        if let Some(path) = path.filter(|p| p.is_absolute() && p.is_file()) {
+            games.push(Game {
+                path,
+                name: name.into(),
+                store: "Riot Games",
+                sources: vec![],
+                art: None,
+            });
+        }
+    }
+}
+/// Windows keeps the path of each game that Game Bar has recognized. This
+/// covers launchers that synxclip cannot read. Store apps have no path here.
+fn recognized_by_windows() -> Vec<PathBuf> {
+    crate::startup::read_children(
+        windows_sys::core::w!(r"System\GameConfigStore\Children"),
+        windows_sys::core::w!("MatchedExeFullPath"),
+    )
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+/// Never record these without an explicit choice, even if Game Bar was told
+/// that one of them is a game.
+fn is_other_app(path: &Path) -> bool {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    [
+        "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "discord", "explorer", "vlc",
+        "obs64",
+    ]
+    .iter()
+    .any(|app| name.eq_ignore_ascii_case(app))
+}
+/// Whether a full screen program is a game, judged by its path alone.
+pub fn is_game(path: &Path) -> bool {
+    if is_other_app(path) {
+        return false;
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.to_ascii_lowercase().ends_with("-shipping.exe") {
+        return true;
+    }
+    let folders: Vec<_> = path
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    folders.iter().any(|f| f == "xboxgames")
+        || folders.windows(3).any(|f| {
+            f[0] == "steamapps"
+                && f[1] == "common"
+                && !["wallpaper_engine", "steamvr", "steamworks shared"].contains(&&*f[2])
+        })
+}
+fn add_recognized(paths: Vec<PathBuf>, games: &mut Vec<Game>) {
+    for path in paths {
+        if path.is_absolute()
+            && !is_other_app(&path)
+            && !games.iter().any(|g| windows::same_path(&g.path, &path))
+            && path.is_file()
+        {
+            games.push(Game {
+                name: synxclip::settings::Settings::game_name(&path),
+                path,
+                store: "Found by Windows",
+                sources: vec![],
+                art: None,
+            });
+        }
+    }
+}
 /// `None` finds executables only. Passing a flag also locates artwork files,
 /// without decoding them, and lets the caller stop a scan it no longer needs.
 /// A stopped scan returns nothing instead of a partial catalog.
@@ -327,9 +423,24 @@ pub fn scan(wanted: Option<&AtomicBool>) -> Vec<Game> {
             wanted,
         );
     }
-    if let Some(root) = env::var_os("ProgramFiles(x86)") {
-        steam(&PathBuf::from(root).join("Steam"), &mut games, wanted);
+    // Steam can be installed on any drive.
+    let root = crate::startup::read(
+        windows_sys::core::w!(r"Software\Valve\Steam"),
+        windows_sys::core::w!("SteamPath"),
+    )
+    .ok()
+    .flatten()
+    .map(PathBuf::from)
+    .filter(|p| p.is_dir())
+    .or_else(|| Some(PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Steam")));
+    if let Some(root) = root {
+        steam(&root, &mut games, wanted);
     }
+    if let Some(root) = env::var_os("ProgramData") {
+        let metadata = PathBuf::from(root).join("Riot Games/Metadata");
+        riot(&metadata, &mut games, wanted);
+    }
+    add_recognized(recognized_by_windows(), &mut games);
     if cancelled(wanted) {
         return Vec::new();
     }
@@ -406,6 +517,86 @@ fn scans_locate_artwork_without_decoding_and_stop_when_cancelled() {
     assert!(find(Some(&stopped)).is_empty());
     assert!(scan(Some(&stopped)).is_empty());
     fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn riot_products_are_found_on_any_drive() {
+    let root = test_dir("riot");
+    let base = root.join("games/VALORANT/live");
+    let exe = base.join("ShooterGame/Binaries/Win64/VALORANT-Win64-Shipping.exe");
+    let meta = root.join("metadata/valorant.live");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::create_dir_all(&meta).unwrap();
+    fs::create_dir_all(root.join("metadata/league_of_legends.live")).unwrap();
+    let install = base.display().to_string().replace('\\', "/");
+    fs::write(
+        meta.join("valorant.live.product_settings.yaml"),
+        format!("locale_data:\n    default_locale: \"en_US\"\nproduct_install_full_path: \"{install}\"\nproduct_install_root: \"C:/\"\n"),
+    )
+    .unwrap();
+    let find = || {
+        let mut games = Vec::new();
+        riot(&root.join("metadata"), &mut games, None);
+        games
+    };
+    assert!(find().is_empty(), "an uninstalled game stays hidden");
+    fs::write(&exe, b"").unwrap();
+    let mut games = find();
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].name, "VALORANT");
+    assert!(windows::same_path(&games[0].path, &exe));
+
+    // Windows may know the same game, a missing one and a browser.
+    let (extra, browser) = (root.join("Extra.exe"), root.join("Chrome.exe"));
+    fs::write(&extra, b"").unwrap();
+    fs::write(&browser, b"").unwrap();
+    let known = vec![exe, extra.clone(), browser, root.join("gone.exe")];
+    add_recognized(known, &mut games);
+    assert_eq!(games.len(), 2);
+    assert_eq!(games[1].path, extra);
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn full_screen_games_are_told_apart_from_apps() {
+    for (path, game) in [
+        (
+            r"D:\Riot\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe",
+            true,
+        ),
+        (
+            r"D:\Lib\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
+            true,
+        ),
+        (r"C:\XboxGames\Forza\Content\forza.exe", true),
+        (
+            r"C:\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+            false,
+        ),
+        (r"C:\Steam\steamapps\common\loose.exe", false),
+        (
+            r"C:\Steam\steamapps\common\OBS Studioin4bit\obs64.exe",
+            false,
+        ),
+        (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            false,
+        ),
+        (
+            r"C:\Riot Games\Riot Client\RiotClientElectron\Riot Client.exe",
+            false,
+        ),
+    ] {
+        assert_eq!(is_game(Path::new(path)), game, "{path}");
+    }
+}
+#[test]
+#[ignore = "prints the games installed on this PC"]
+fn installed_games() {
+    let start = std::time::Instant::now();
+    let games = scan(None);
+    eprintln!("scan {:?}", start.elapsed());
+    for g in games {
+        eprintln!("{} | {} | {}", g.name, g.store, g.path.display());
+    }
 }
 #[test]
 fn artwork_decodes_visible_covers_once_and_skips_hidden_ones() {
