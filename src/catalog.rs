@@ -363,7 +363,7 @@ fn recognized_by_windows() -> Vec<PathBuf> {
 }
 /// Never record these without an explicit choice, even if Game Bar was told
 /// that one of them is a game.
-fn is_other_app(path: &Path) -> bool {
+pub fn is_other_app(path: &Path) -> bool {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     [
         "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "discord", "explorer", "vlc",

@@ -1,0 +1,4 @@
+# Link the C++ runtime into the EXE. Without this, synxclip does not start on a
+# PC that has no Visual C++ Redistributable, and Setup cannot install one.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1094,7 +1094,7 @@ fn ffmpeg_frame(
         if position > 20. {
             // Avoid decoding thousands of inter frames just to draw ten
             // small samples. The handle preview still seeks precisely.
-            cmd.args(["-skip_frame", "nokey"]);
+            cmd.args(["-skip_frame", "nokey", "-discard:v", "nokey"]);
         }
         format!(
             "fps={:.8}:start_time=0:round=up,scale=128:72:force_original_aspect_ratio=increase,crop=128:72,tpad=stop_mode=clone:stop=10,tile=10x1",
@@ -1192,10 +1192,30 @@ fn recycle_clip(key: &FileKey, directory: &Path) -> Result<(), &'static str> {
     {
         return Err("Clip changed or moved. Select it again.");
     }
+    wait_until_free(path);
     if !crate::windows::recycle(path) || !matches!(path.try_exists(), Ok(false)) {
         return Err("Couldn't move the clip to the Recycle Bin. Close other players and retry.");
     }
     Ok(())
+}
+
+/// The player closes its file on another thread shortly after it is dropped.
+/// False when another program still holds the file.
+fn wait_until_free(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x10000;
+    for _ in 0..20 {
+        // Share everything, so this check never blocks another program.
+        let file = fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(7)
+            .open(path);
+        if file.is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 fn confirm_delete(m: &mut Model) {
@@ -1335,11 +1355,38 @@ fn export(path: &Path, start: f64, duration: f64, exact: bool) -> Result<PathBuf
 // Never overwrite an unrelated file if the source changed during the export.
 fn replace(original: &Path, rendered: &Path) -> std::io::Result<PathBuf> {
     let dir = original.with_file_name("Originals");
+    if !wait_until_free(original) {
+        return Err(io::Error::other("The original is open in another program"));
+    }
     fs::create_dir_all(&dir)?;
     let backup = dir.join(rendered.file_name().unwrap());
     fs::hard_link(original, &backup)?;
-    fs::rename(rendered, original)?;
+    if let Err(e) = fs::rename(rendered, original) {
+        // The original is untouched. Drop the extra link to it.
+        let _ = fs::remove_file(&backup);
+        return Err(e);
+    }
     Ok(backup)
+}
+const REPLACED: &str = "Replaced. Backup saved in Originals.";
+/// Removes unfinished files that a crash or power loss left behind.
+pub fn remove_unfinished(dir: &Path) {
+    let day = Duration::from_secs(86_400);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = (name.starts_with(".clip-") && name.ends_with(".tmp"))
+            || (name.starts_with(".trim-") && name.ends_with(".partial"));
+        if ours
+            && entry.metadata().is_ok_and(|f| {
+                f.is_file()
+                    && f.modified()
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day))
+            })
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 fn save(m: &mut Model, replace_original: bool) {
     let Some(handle) = m.handle.clone() else {
@@ -1381,7 +1428,7 @@ fn save(m: &mut Model, replace_original: bool) {
                 message = "Source changed. Saved the trim separately.".into();
             } else if replace_original {
                 message = if replace(&path, rendered).is_ok() {
-                    "Replaced. Backup saved in Originals."
+                    REPLACED
                 } else {
                     "Could not replace. Saved the trim separately."
                 }
@@ -1394,6 +1441,12 @@ fn save(m: &mut Model, replace_original: bool) {
         handle.update(move |m, _| {
             let l = &mut m.library;
             if l.generation != g {
+                // The window was closed meanwhile. Show problems on return.
+                match &result {
+                    Err(e) => m.message = format!("Trim failed. {e}"),
+                    Ok(_) if !message.is_empty() && message != REPLACED => m.message = message,
+                    Ok(_) => {}
+                }
                 if l.active.load(Ordering::Acquire)
                     && result.is_ok()
                     && path.parent() == Some(m.applied.directory().as_path())
@@ -1574,7 +1627,8 @@ fn shelf(l: &Library, j: usize, w: f32) -> El {
                     },
                 )
                 .virtual_rows_version((l.generation, l.revision, j))
-                .virtual_overscan(280., 80.),
+                // In viewports, not points.
+                .virtual_overscan(0.25, 0.08),
         );
     col()
         .w(w)
@@ -1688,7 +1742,7 @@ pub fn moments(s: &Model, w: f32, h: f32) -> El {
                     move |m: &Model, j| shelf(&m.library, j, w),
                 )
                 .virtual_rows_version(version)
-                .virtual_overscan(220., 80.),
+                .virtual_overscan(0.7, 0.25),
         );
     if !s.show_clip && s.live.is_some() {
         return el()
@@ -2096,6 +2150,52 @@ mod tests {
         d
     }
     #[test]
+    fn only_old_unfinished_files_are_removed() {
+        let dir = dir("unfinished");
+        let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+        for (name, aged) in [
+            (".clip-1-2.tmp", true),
+            (".trim-1-2.partial", true),
+            (".clip-3-4.tmp", false),
+            ("Game - Replay-1.mp4", true),
+            ("notes.tmp", true),
+        ] {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            if aged {
+                file.set_modified(old).unwrap();
+            }
+        }
+        remove_unfinished(&dir);
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".clip-3-4.tmp", "Game - Replay-1.mp4", "notes.tmp"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_failed_replace_leaves_no_backup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = dir("replace-locked");
+        let (original, rendered) = (dir.join("a.mp4"), dir.join("a - trim 1.mp4"));
+        fs::write(&original, b"original").unwrap();
+        fs::write(&rendered, b"trim").unwrap();
+        // Read and write sharing only, like many video players.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&original)
+            .unwrap();
+        assert!(replace(&original, &rendered).is_err());
+        assert!(!dir.join("Originals").exists());
+        drop(lock);
+        let backup = replace(&original, &rendered).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"trim");
+        assert_eq!(fs::read(backup).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn moments_delete_requires_confirmation_and_targets_selected_clip() {
         let dir = dir("delete-ui");
         for name in ["one.mp4", "two.mp4"] {
@@ -2214,6 +2314,43 @@ mod tests {
         }
         assert!(rt.find("450.mp4").is_some());
         assert!(rt.find("new.mp4").is_none());
+    }
+    #[test]
+    fn a_full_library_mounts_a_few_cards() {
+        let mut m = Model::new(mpsc::channel().0, Default::default());
+        let l = &mut m.library;
+        l.clips = (0..500)
+            .map(|i| Clip {
+                path: PathBuf::from(format!("{i}.mp4")),
+                day: format!("Day {}", i / 25),
+                ..Default::default()
+            })
+            .collect();
+        l.ready = true;
+        l.groups = group_by_day(&l.clips);
+        assert_eq!(l.groups.len(), 20);
+        let mut rt = rune::Runtime::new(
+            m,
+            crate::ui::view,
+            (1280., 800.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            rt.update(|_, _| {});
+            rt.frame(1. / 60.);
+        }
+        let mounted = (0..500)
+            .filter(|i| rt.find(&format!("{i}.mp4")).is_some())
+            .count();
+        eprintln!("{mounted} cards, {:?} per update", start.elapsed() / 100);
+        assert!((5..=40).contains(&mounted), "{mounted} cards mounted");
     }
     #[test]
     fn helpers_timeout_and_cancel() {

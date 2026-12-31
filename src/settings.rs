@@ -22,6 +22,19 @@ pub fn clips() -> PathBuf {
     library_path(PathBuf::from(env::var_os("USERPROFILE").expect("USERPROFILE")).join("Videos"))
 }
 
+/// Backup and antivirus programs can hold a file for a moment.
+fn read_when_free(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    let mut result = fs::read(path);
+    for _ in 0..10 {
+        if !matches!(&result, Err(e) if e.kind() != io::ErrorKind::NotFound) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        result = fs::read(path);
+    }
+    result
+}
+
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Close {
     Taskbar,
@@ -286,17 +299,22 @@ impl Settings {
         // The previous recorder profile is read-only. All subsequent changes go
         // to the new profile. Never fall back on a parse or permissions error.
         let profile = root().join("settings.json");
-        let bytes = fs::read(&profile).or_else(|e| {
+        let bytes = read_when_free(&profile).or_else(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 fs::read(local().join("ClipRune/settings.json"))
             } else {
                 Err(e)
             }
         });
-        if let Ok(bytes) = bytes {
-            if let Some(s) = Self::parse(&bytes) {
-                return s;
-            }
+        let found = !matches!(&bytes, Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if let Ok(bytes) = &bytes
+            && let Some(s) = Self::parse(bytes)
+        {
+            return s;
+        }
+        if found {
+            // The next change replaces the profile. Keep a copy of this one.
+            let _ = fs::copy(&profile, profile.with_file_name("settings.unreadable.json"));
             if let Ok(backup) = fs::read(profile.with_file_name("settings.json.bak"))
                 && let Some(mut s) = Self::parse(&backup)
             {
@@ -304,12 +322,6 @@ impl Settings {
                 s.audio &= !2;
                 return s;
             }
-            return Self {
-                manual_start: true,
-                ..Self::default()
-            };
-        }
-        if bytes.is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
             return Self {
                 manual_start: true,
                 ..Self::default()
@@ -454,23 +466,35 @@ impl Settings {
         }
         changed
     }
-    /// Some games, such as Roblox, run each version from a new folder and
-    /// delete the old one. Keep one entry and the user's choice for it.
+    /// Roblox runs each version from a new folder in Versions. Keep the user's
+    /// choice, and one entry once the old version is gone.
     fn follow_update(&mut self, path: &std::path::Path) -> bool {
         let base = |p: &std::path::Path| p.ancestors().nth(2).map(PathBuf::from);
-        let (Some(folder), Some(name)) = (base(path), path.file_name()) else {
+        let Some(folder) = base(path).filter(|f| {
+            f.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Versions"))
+        }) else {
             return false;
         };
-        let old = std::iter::once(&mut self.game)
+        let older = |old: &PathBuf| {
+            old.file_name()
+                .zip(path.file_name())
+                .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new))
+                && base(old).is_some_and(|old| same_game(&old, &folder))
+        };
+        if let Some(old) = std::iter::once(&mut self.game)
             .chain(&mut self.other_games)
             .chain(&mut self.disabled_games)
-            .find(|old| {
-                old.file_name()
-                    .is_some_and(|old| old.eq_ignore_ascii_case(name))
-                    && base(old).is_some_and(|old| same_game(&old, &folder))
-                    && !old.exists()
-            });
-        old.map(|old| *old = path.into()).is_some()
+            .find(|old| older(old) && !old.exists())
+        {
+            *old = path.into();
+            return true;
+        }
+        let disabled = self.disabled_games.iter().any(older);
+        if disabled {
+            self.disabled_games.push(path.into());
+        }
+        disabled
     }
     pub fn preview_allowed(&self) -> bool {
         !self.hide_idle_preview && !self.desktop && self.game.is_absolute()
@@ -794,6 +818,23 @@ mod tests {
         assert!(cfg.include_detected([&game("three")]));
         assert_eq!(cfg.disabled_games, [game("three")]);
         assert!(!cfg.records(&game("three")) && !cfg.auto);
+        // The old version can still be there when the new one starts.
+        let dir = env::temp_dir().join(format!("synxclip-versions-{}", std::process::id()));
+        let kept = dir.join(r"Versions\one\RobloxPlayerBeta.exe");
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        fs::write(&kept, b"").unwrap();
+        let mut both = Settings::default();
+        both.set_game(kept.clone(), false);
+        let new = dir.join(r"Versions\two\RobloxPlayerBeta.exe");
+        both.include_detected([&new]);
+        assert_eq!(both.disabled_games, [kept, new]);
+        fs::remove_dir_all(dir).unwrap();
+        // Different games can share a file name outside a Versions folder.
+        let mut steam = Settings::default();
+        steam.set_game(PathBuf::from(r"C:\missing\common\Portal\hl2.exe"), false);
+        let other = PathBuf::from(r"C:\missing\common\Half-Life 2\hl2.exe");
+        steam.include_detected([&other]);
+        assert!(steam.records(&other));
         // Another program in a sibling folder is a separate game.
         let other = PathBuf::from(r"C:\missing\Versions\two\Other.exe");
         assert!(cfg.include_detected([&other]));

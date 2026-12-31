@@ -224,7 +224,11 @@ struct FilteredDesktop {
     }
 
     bool read(int64_t time, int64_t origin, int64_t cursor) {
-        if (time >= scan_at || (events && events->changed.exchange(false, std::memory_order_acq_rel))) {
+        const bool created = events && events->changed.exchange(false, std::memory_order_acq_rel);
+        // An allowed app may have just started an excluded child. Its sound
+        // is inside a tree that is already captured, so check the tree now.
+        if (created) tree_at = 0;
+        if (created || time >= scan_at) {
             try {
                 scan(time);
                 scan_at = time + second / 4;

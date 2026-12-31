@@ -103,8 +103,8 @@ extern "C" bool clip_recycle(const wchar_t* path) {
            SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && !aborted;
 }
 
-extern "C" void clip_feedback(bool sound, bool notify) {
-    if(sound) MessageBeep(MB_OK);
+extern "C" void clip_feedback(bool sound, bool notify, bool saved) {
+    if(sound) MessageBeep(saved ? MB_OK : MB_ICONERROR);
     if(!notify) return;
     HWND w=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
     if(!w) return;
@@ -120,7 +120,7 @@ extern "C" void clip_feedback(bool sound, bool notify) {
         data.dwInfoFlags=NIIF_USER|NIIF_NOSOUND;
         data.hBalloonIcon=data.hIcon;
         wcscpy_s(data.szInfoTitle,app);
-        wcscpy_s(data.szInfo,L"Clip saved");
+        wcscpy_s(data.szInfo,saved ? L"Clip saved" : L"Clip was not saved. Open synxclip for details.");
         Shell_NotifyIconW(NIM_MODIFY,&data);
         Sleep(5000);
         Shell_NotifyIconW(NIM_DELETE,&data);

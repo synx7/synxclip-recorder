@@ -200,9 +200,18 @@ fn dispatch() -> io::Result<bool> {
         return Ok(true);
     }
     if is_setup(&exe) {
+        // Replacing the file does not change a copy that is already running.
+        let running = crate::recorder_lock().is_err();
+        let old = install::identity(&dest);
         place(&exe, &dest, &root().join("updates"))?;
         register(&dest, &shortcut()?, KEY, true)?;
         startup::relocate(&dest, false)?;
+        if running && old != install::identity(&dest) {
+            message(
+                "synxclip is updated. Quit it from the system tray, then open it again to use the new version.",
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
         Command::new(&dest).arg("--show").spawn()?;
         return Ok(true);
     }

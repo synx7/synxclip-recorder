@@ -35,6 +35,9 @@ struct Runtime {
     }
     ~Runtime() {
         MFShutdown();
+        // Windows can unload the DLLs behind these cached pointers once COM
+        // closes. The next session would then call into freed memory.
+        winrt::clear_factory_cache();
         winrt::uninit_apartment();
     }
 };
@@ -46,6 +49,8 @@ struct Work {
         while (operation.Status() == AsyncStatus::Started) {
             if (cancelled(context) || GetTickCount64() >= deadline) {
                 operation.Cancel();
+                // Let a transcoder close its output file before it is removed.
+                for (int i = 0; i < 250 && operation.Status() == AsyncStatus::Started; ++i) Sleep(4);
                 winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
             }
             Sleep(4);
@@ -60,6 +65,9 @@ extern "C" int clip_media(const wchar_t *path, const wchar_t *output, int64_t at
                           void *ctx, bool (*cancelled)(void *)) noexcept {
     try {
         Runtime runtime;
+        // Exceptions own COM objects. Handle them before the runtime closes,
+        // because that can unload the DLL that implements them.
+        try {
         Work work{ctx, cancelled, GetTickCount64() + (output ? 1200000 : count > 1 ? 30000 : 10000)};
         com_ptr<IMFAttributes> attrs;
         check_hresult(MFCreateAttributes(attrs.put(), 1));
@@ -187,6 +195,9 @@ extern "C" int clip_media(const wchar_t *path, const wchar_t *output, int64_t at
             buffer->Unlock();
         }
         return S_OK;
+        } catch (...) {
+            return winrt::to_hresult();
+        }
     } catch (...) {
         return winrt::to_hresult();
     }

@@ -24,6 +24,8 @@ pub struct Model {
     pub status: Status,
     pub message: String,
     toast: Option<(String, std::time::Instant)>,
+    /// Whether another window hides this one, and when that was checked.
+    covered: Option<(std::time::Instant, bool)>,
     pub library: Library,
     pub live: Option<rune::Pixels>,
     recent: filmstrip::Filmstrip,
@@ -61,6 +63,7 @@ impl Model {
             status: Status::default(),
             message: String::new(),
             toast: None,
+            covered: None,
             library: Library::default(),
             live: None,
             recent: Default::default(),
@@ -1018,7 +1021,25 @@ pub fn poll(s: &mut Model, _: f64, tx: &mut Tx) -> bool {
     {
         s.reload();
     }
-    s.set_preview_demand(s.demand());
+    let mut demand = s.demand();
+    if demand.preview && demand.timeline {
+        const CHECK: std::time::Duration = std::time::Duration::from_millis(500);
+        let covered = match s.covered {
+            Some((at, covered)) if at.elapsed() < CHECK => covered,
+            _ => {
+                let covered = windows::covered();
+                s.covered = Some((std::time::Instant::now(), covered));
+                covered
+            }
+        };
+        if covered {
+            // Usually by the game itself. Two frames per second still fill the
+            // history strip for when the user returns.
+            demand.timeline = false;
+            tx.wake_after(CHECK);
+        }
+    }
+    s.set_preview_demand(demand);
     if s.page == 0
         && (s.show_clip || s.live.is_none())
         && !s.library.viewing()

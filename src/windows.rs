@@ -7,7 +7,7 @@ unsafe extern "C" {
     fn clip_audio_sessions(pids: *mut u32, playing: *mut bool, limit: usize) -> usize;
     fn clip_microphone(out: *mut u16, n: usize);
     fn clip_recycle(path: *const u16) -> bool;
-    fn clip_feedback(sound: bool, notify: bool);
+    fn clip_feedback(sound: bool, notify: bool, saved: bool);
 }
 pub fn capture_details(error: &str, mode: &str) -> (String, String) {
     let (mut build, mut template, mut instance) = (0, u32::MAX, u32::MAX);
@@ -105,8 +105,12 @@ pub fn recycle(p: &Path) -> bool {
 }
 pub fn feedback(sound: bool, notify: bool) {
     if sound || notify {
-        thread::spawn(move || unsafe { clip_feedback(sound, notify) });
+        thread::spawn(move || unsafe { clip_feedback(sound, notify, true) });
     }
+}
+/// A lost clip is always reported. The player may be in a full screen game.
+pub fn save_failed() {
+    thread::spawn(|| unsafe { clip_feedback(true, true, false) });
 }
 pub fn microphone() -> String {
     let mut name = [0u16; 512];
@@ -224,6 +228,12 @@ struct Search<'a> {
     filter: Option<&'a synxclip::settings::Settings>,
     results: Vec<(usize, PathBuf)>,
 }
+/// Some games open a helper window of a few pixels before the real one.
+fn tiny(hwnd: HWND) -> bool {
+    let mut area = Default::default();
+    let known = unsafe { GetWindowRect(hwnd, &mut area) } != 0;
+    known && (area.right - area.left < 64 || area.bottom - area.top < 64)
+}
 unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
     unsafe {
         if IsWindowVisible(hwnd) != 0
@@ -231,6 +241,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
             && GetWindowTextLengthW(hwnd) > 0
             && GetWindow(hwnd, GW_OWNER).is_null()
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
+            && !tiny(hwnd)
             && let Some(path) = executable(hwnd)
         {
             // EnumWindows calls synchronously, with the Search borrowed by windows().
@@ -268,7 +279,71 @@ pub fn find(cfg: &synxclip::settings::Settings) -> Option<(usize, PathBuf)> {
     // closes, even if a different allowed game comes to the foreground.
     windows(Some(cfg)).into_iter().next()
 }
-/// The foreground app, when its window covers a whole monitor.
+/// Whether another window hides all of this app's main window.
+pub fn covered() -> bool {
+    use windows_sys::Win32::{Foundation::RECT, Graphics::Dwm::*, Graphics::Gdi::*};
+    struct Order {
+        above: Vec<RECT>,
+        covered: bool,
+    }
+    // Windows arrive from front to back. Stop at our own.
+    unsafe extern "system" fn next(hwnd: HWND, data: isize) -> i32 {
+        unsafe {
+            let order = &mut *(data as *mut Order);
+            let (mut area, mut pid, mut cloaked) = (RECT::default(), 0, 0u32);
+            if IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || GetWindowRect(hwnd, &mut area) == 0
+            {
+                return 1;
+            }
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == std::process::id() {
+                if area.right - area.left < 600 {
+                    return 1; // A menu or tooltip.
+                }
+                // A maximized window extends past the edges of its monitor.
+                let mut monitor = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                );
+                let m = monitor.rcMonitor;
+                order.covered = order.above.iter().any(|a| {
+                    a.left <= area.left.max(m.left)
+                        && a.top <= area.top.max(m.top)
+                        && a.right >= area.right.min(m.right)
+                        && a.bottom >= area.bottom.min(m.bottom)
+                });
+                return 0;
+            }
+            // Overlays let this window show through. Cloaked windows are on
+            // another virtual desktop or suspended.
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if style & (WS_EX_LAYERED | WS_EX_TRANSPARENT) == 0
+                && (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4)
+                    != 0
+                    || cloaked == 0)
+            {
+                order.above.push(area);
+            }
+            1
+        }
+    }
+    let mut order = Order {
+        above: Vec::new(),
+        covered: false,
+    };
+    unsafe {
+        EnumWindows(Some(next), &mut order as *mut _ as isize);
+    }
+    order.covered
+}
+/// The foreground app, when its window covers a whole monitor. A maximized
+/// window with a title bar does not count, even where there is no taskbar.
 pub fn fullscreen_app() -> Option<PathBuf> {
     covering_app(unsafe { GetForegroundWindow() } as usize)
 }
@@ -291,7 +366,9 @@ pub fn covering_app(hwnd: usize) -> Option<PathBuf> {
             return None;
         }
         let screen = monitor.rcMonitor;
-        if window.left > screen.left
+        let caption = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
+        if (caption && IsZoomed(hwnd) != 0)
+            || window.left > screen.left
             || window.top > screen.top
             || window.right < screen.right
             || window.bottom < screen.bottom
@@ -387,6 +464,11 @@ impl Listener {
             }
             let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
             let _ = ready.send(GetCurrentThreadId());
+            // Another program can hold a shortcut at sign-in and release it later.
+            let mut retry = 0;
+            if active.iter().any(String::is_empty) {
+                retry = SetTimer(null_mut(), 0, 15_000, None);
+            }
             let mut single: Option<single_key::Binding> = None;
             let mut heartbeat = 0;
             let mut target = 0;
@@ -415,6 +497,29 @@ impl Listener {
                         active[0] = if ok { keys[0].label() } else { String::new() };
                         let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
                     }
+                } else if retry != 0 && msg.message == WM_TIMER && msg.wParam == retry {
+                    let mut found = false;
+                    let mut waiting = false;
+                    for (i, key) in keys.into_iter().enumerate() {
+                        if key.passthrough() || !active[i].is_empty() {
+                            continue;
+                        }
+                        if RegisterHotKey(null_mut(), i as i32 + 1, key.mods | MOD_NOREPEAT, key.vk)
+                            != 0
+                        {
+                            active[i] = key.label();
+                            found = true;
+                        } else {
+                            waiting = true;
+                        }
+                    }
+                    if found {
+                        let _ = tx.send(Command::Keys(active.clone(), !hook.is_null()));
+                    }
+                    if !waiting {
+                        KillTimer(null_mut(), retry);
+                        retry = 0;
+                    }
                 } else if msg.message == WM_HOTKEY && msg.wParam == 1 && !keys[0].passthrough() {
                     let _ = tx.send(Command::Save);
                 } else if msg.message == WM_HOTKEY && msg.wParam == 2 {
@@ -427,8 +532,10 @@ impl Listener {
                     DispatchMessageW(&msg);
                 }
             }
-            if heartbeat != 0 {
-                KillTimer(null_mut(), heartbeat);
+            for timer in [heartbeat, retry] {
+                if timer != 0 {
+                    KillTimer(null_mut(), timer);
+                }
             }
             for id in 1..=2 {
                 UnregisterHotKey(null_mut(), id);

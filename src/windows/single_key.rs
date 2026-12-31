@@ -132,6 +132,8 @@ impl Binding {
             self.held = unsafe { GetAsyncKeyState(self.vk as i32) < 0 };
             return register(keyboard(self.window));
         }
+        // The key can be released on the lock screen, where no input arrives.
+        self.held &= unsafe { GetAsyncKeyState(self.vk as i32) < 0 };
         true
     }
 

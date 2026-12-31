@@ -120,7 +120,9 @@ pub(super) fn api<W: Write>(
 }
 
 fn download(asset: Option<u64>, limit: u64, tx: &mpsc::SyncSender<Chunk>) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(if asset.is_some() { 180 } else { 30 });
+    // A stalled connection ends after 8 seconds without data, set below. The
+    // total only needs to stop an endless download on a slow one.
+    let deadline = Instant::now() + Duration::from_secs(if asset.is_some() { 1800 } else { 30 });
     let path = match asset {
         Some(id) => format!("/{REPO}/assets/{id}"),
         None => format!("/{REPO}/latest"),

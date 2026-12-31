@@ -205,6 +205,7 @@ struct Session {
     com_ptr<ICodecAPI> codec;
     com_ptr<IMFSample> previous;
     unsigned credits = 0;
+    int64_t resized_at = 0;
     int64_t origin = 0, last = 0, last_image = 0, last_request = 0, last_output = -1, last_idr = 0;
     bool drained = false, force_next_image = true;
     MFT_OUTPUT_STREAM_INFO info{};
@@ -328,24 +329,36 @@ struct Session {
             check_hresult(device->CreateTexture2D(&desc, nullptr, test_image.put()));
             check_hresult(device->CreateRenderTargetView(test_image.get(), nullptr, test_target.put()));
         }
-        // Keep the encoder size fixed for this replay. Round to even NV12
-        // dimensions and never enlarge a source smaller than the selected cap.
-        w = source.Width & ~1;
-        h = source.Height & ~1;
-        if (height_cap > 0 && h > height_cap) {
-            h = height_cap;
-            w = int((int64_t(source.Width) * h + source.Height) / (2LL * source.Height)) * 2;
+        // The encoder keeps this size until the session ends.
+        const auto size = output_size();
+        w = size.Width;
+        h = size.Height;
+        if (w < 16 || h < 16)
+            winrt::throw_hresult(E_INVALIDARG);
+        if (packet) configure_processor();
+    }
+
+    // Round to even NV12 dimensions and never enlarge a source smaller than
+    // the selected cap.
+    SizeInt32 output_size() const {
+        SizeInt32 out{source.Width & ~1, source.Height & ~1};
+        if (height_cap > 0 && out.Height > height_cap) {
+            out.Height = height_cap;
+            out.Width = int((int64_t(source.Width) * out.Height + source.Height) / (2LL * source.Height)) * 2;
         }
         // Most hardware H.264 encoders reject ultra-wide 5K surfaces even
         // though their height is within the selected cap. Keep the aspect
         // ratio and fit the long edge to the broadly supported 4096 limit.
-        if (w > 4096) {
-            w = 4096;
-            h = int((int64_t(source.Height) * w + source.Width) / (2LL * source.Width)) * 2;
+        if (out.Width > 4096) {
+            out.Width = 4096;
+            out.Height = int((int64_t(source.Height) * out.Width + source.Width) / (2LL * source.Width)) * 2;
         }
-        if (w < 16 || h < 16)
-            winrt::throw_hresult(E_INVALIDARG);
-        if (packet) configure_processor();
+        return out;
+    }
+    // Games often open a small window and enlarge it. Ignore changes below 1/16.
+    bool wrong_size() const {
+        const auto size = output_size();
+        return std::abs(size.Width - w) * 16 > w || std::abs(size.Height - h) * 16 > h;
     }
 
     void configure_processor() {
@@ -778,8 +791,10 @@ struct Session {
                     frame.Close();
                     source = size;
                     pool.Recreate(wrapped, Pixel::B8G8R8A8UIntNormalized, 2, source);
-                    if (packet) configure_processor();
-                    else monitor = {};
+                    if (packet) {
+                        configure_processor();
+                        resized_at = !desktop() && wrong_size() ? now : 0;
+                    } else monitor = {};
                     ++stats.no_image;
                     return true;
                 }
@@ -930,6 +945,11 @@ struct Session {
                 }
             }
             pump();
+            if (resized_at && now - resized_at > 2 * second) {
+                // The engine starts a new session at the new size.
+                stage = "following the new game window size";
+                winrt::throw_hresult(DXGI_ERROR_MODE_CHANGE_IN_PROGRESS);
+            }
             if (credits) {
                 encoder_stall = {};
                 bool progress = false;
@@ -995,6 +1015,9 @@ struct Runtime {
     }
     ~Runtime() {
         MFShutdown();
+        // Windows can unload the DLLs behind these cached pointers once COM
+        // closes. The next session would then call into freed memory.
+        winrt::clear_factory_cache();
         winrt::uninit_apartment();
         if (mta) CoDecrementMTAUsage(mta);
     }
@@ -1007,23 +1030,31 @@ extern "C" int clip_video(uintptr_t hwnd, int fps, int kbps, int quality_speed, 
         quality_speed < -1 || quality_speed > 100 || height < 0 || height > 4320 || (height & 1))
         return E_INVALIDARG;
     const char* stage = "starting Media Foundation";
+    HRESULT hr = S_OK;
     try {
         Runtime runtime;
         Session s{reinterpret_cast<HWND>(hwnd), fps, kbps * 1000, quality_speed, height, ctx, stop, packet, status, preview, borderless != 0};
         try {
             s.run();
         } catch (...) {
+            // The exception owns a COM object. Release it here, because
+            // leaving this scope can unload the DLL that implements it.
+            hr = winrt::to_hresult();
             stage = s.stage;
-            throw;
+            // A lost GPU can surface as an unrelated encoder error.
+            const HRESULT lost = s.device ? s.device->GetDeviceRemovedReason() : S_OK;
+            if (FAILED(lost)) hr = lost;
         }
-        return 0;
     } catch (...) {
-        auto hr = winrt::to_hresult();
+        hr = winrt::to_hresult();
+    }
+    if (FAILED(hr)) {
         char error[192];
         // A service HRESULT alone cannot identify which Windows service
         // is disabled. The UI checks the template and current instance.
         std::snprintf(error, sizeof(error), "Video error while %s (0x%08X)", stage, unsigned(hr));
         status(ctx, error);
-        return hr;
     }
+    return hr;
 }
+

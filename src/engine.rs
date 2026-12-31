@@ -224,9 +224,31 @@ fn unknown_apps_are_looked_up_a_few_times() {
 fn target_allowed(cfg: &Settings, target: &std::path::Path) -> bool {
     cfg.desktop || cfg.records(target)
 }
-// Only known temporary GPU and watchdog failures may start another
-// automatic session. Windows cancellation, denied access and service errors
-// must wait for an explicit start.
+const RESIZED: &str = "0x887A0025";
+/// When automatic replay tries the same window again. `None` means only the
+/// user can fix it: cancelled or denied capture, a disabled Windows service,
+/// or a PC without capture or a hardware encoder.
+fn restart_delay(note: &str, attempts: u32) -> Option<Duration> {
+    if [
+        "0x80070005",
+        "0x800704C7",
+        "0x80070422",
+        "0x80070426",
+        "0xC00D5212",
+        "checking Windows Graphics Capture support",
+    ]
+    .iter()
+    .any(|cause| note.contains(cause))
+    {
+        return None;
+    }
+    Some(if note.contains(RESIZED) {
+        Duration::ZERO
+    } else {
+        retry_delay(note, attempts).unwrap_or(Duration::from_secs(30))
+    })
+}
+// Known temporary GPU and watchdog failures get three quick tries.
 fn retry_delay(note: &str, attempts: u32) -> Option<Duration> {
     (attempts < 3
         && [
@@ -250,6 +272,38 @@ pub fn run(
 ) {
     let directory = settings::clips();
     run_in(ui, rx, tx, cfg, directory, discover_later, indicator);
+}
+/// A custom folder can be on a drive that is no longer connected. Keep the
+/// clip in the default folder instead of losing it.
+fn save_folder(
+    folder: std::path::PathBuf,
+    spare: std::path::PathBuf,
+) -> (std::path::PathBuf, Result<(), String>) {
+    match std::fs::create_dir_all(&folder) {
+        Err(_) if folder != spare => {
+            let result = std::fs::create_dir_all(&spare).map_err(|e| e.to_string());
+            (spare, result)
+        }
+        result => (folder, result.map_err(|e| e.to_string())),
+    }
+}
+#[test]
+fn an_unavailable_save_folder_falls_back_to_the_default() {
+    let dir = std::env::temp_dir().join(format!("synxclip-folder-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A file in the way fails like a missing drive.
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    let (custom, spare) = (dir.join("custom"), dir.join("default"));
+    assert_eq!(save_folder(custom.clone(), spare.clone()), (custom, Ok(())));
+    assert!(!spare.exists());
+    assert_eq!(
+        save_folder(blocked.join("clips"), spare.clone()),
+        (spare.clone(), Ok(()))
+    );
+    assert!(spare.is_dir());
+    assert!(save_folder(blocked.join("a"), blocked.join("b")).1.is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 fn scan_games(tx: Sender<Command>) {
     thread::spawn(move || {
@@ -276,6 +330,10 @@ fn run_in(
     if discover_later && !cfg.desktop {
         scan_games(tx.clone());
     }
+    if discover_later {
+        let folder = cfg.folder.clone().unwrap_or_else(|| output.clone());
+        thread::spawn(move || crate::library::remove_unfinished(&folder));
+    }
     let mut lookup = Lookup::default();
     let mut state = Status::default();
     let mut armed = startup.then_some(cfg);
@@ -284,6 +342,8 @@ fn run_in(
     }
     let mut attempts = 0;
     let mut resume_at: Option<std::time::Instant> = None;
+    // The window that failed. Another one may start without waiting.
+    let mut failed = 0;
     // Keep at most one stopped session until the same game has fresh video.
     let mut missing_since = None;
     let mut fallback: Option<(std::path::PathBuf, Session)> = None;
@@ -467,6 +527,13 @@ fn run_in(
                     if session.is_none() {
                         discover = current.auto;
                         if !current.auto {
+                            // The last game was switched off. A new one may
+                            // still be found, as at startup.
+                            initial_discovery = (discover_later
+                                && !current.manual_start
+                                && !current.desktop
+                                && !current.on_launch)
+                                .then(|| current.clone());
                             armed = None;
                         }
                     }
@@ -524,6 +591,7 @@ fn run_in(
                                 .as_ref()
                                 .and_then(|a| a.folder.clone())
                                 .unwrap_or_else(|| output.clone());
+                            let spare = output.clone();
                             let feedback = armed.as_ref().map(|a| (a.sound, a.notify));
                             let title = if let Some((path, _)) = &fallback {
                                 Settings::game_name(path)
@@ -547,13 +615,14 @@ fn run_in(
                                 if let Some(t) = prior {
                                     let _ = t.join();
                                 }
-                                let result = std::fs::create_dir_all(&path)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|_| snapshot.write_mp4(&path.join(&name)));
+                                let (path, result) = save_folder(path, spare);
+                                let result =
+                                    result.and_then(|_| snapshot.write_mp4(&path.join(&name)));
                                 if let Err(error) = &result {
                                     let message = format!("Save failed: {error}");
                                     eprintln!("{message}");
                                     log_engine_error(&message);
+                                    windows::save_failed();
                                 }
                                 if result.is_ok()
                                     && let Some((sound, notify)) = feedback
@@ -578,16 +647,24 @@ fn run_in(
                 state.saving = outstanding != 0;
                 state.result = match result {
                     Ok((path, metadata)) => {
-                        if ui.is_visible() {
-                            ui.update(move |m, _| {
-                                if path.parent() == Some(m.applied.directory().as_path()) {
-                                    let visible = m.handle.as_ref().is_some_and(|h| {
-                                        h.is_visible() && h.is_minimized() != Some(true)
-                                    });
-                                    m.library.saved(path, metadata, visible);
+                        let open = ui.is_visible();
+                        ui.update(move |m, _| {
+                            let folder = m.applied.directory();
+                            if path.parent() != Some(folder.as_path()) {
+                                if folder.is_dir() {
+                                    return; // Changed while this clip was written.
                                 }
-                            });
-                        }
+                                m.message = format!(
+                                    "Save folder unavailable. Clip saved to {}",
+                                    path.display()
+                                );
+                            } else if open {
+                                let visible = m.handle.as_ref().is_some_and(|h| {
+                                    h.is_visible() && h.is_minimized() != Some(true)
+                                });
+                                m.library.saved(path, metadata, visible);
+                            }
+                        });
                         if let SaveOutcome::Failed(_) = &state.result {
                             state.result.clone()
                         } else {
@@ -618,7 +695,9 @@ fn run_in(
                     declined = Some(s.hwnd);
                 }
                 let success = s.stop();
-                (state.note, state.details) = if success {
+                let error = if success { String::new() } else { s.note() };
+                let hwnd = s.hwnd;
+                (state.note, state.details) = if success || error.contains(RESIZED) {
                     Default::default()
                 } else {
                     windows::capture_details(
@@ -627,20 +706,24 @@ fn run_in(
                     )
                 };
                 let stopped = session.take().unwrap();
+                let recorded = stopped.stats().0 > 0.;
                 if !target_alive && cfg.auto {
-                    fallback = None;
+                    // A clip can still be saved shortly after the game closes.
+                    fallback = (still_allowed && recorded).then(|| (state.target.clone(), stopped));
                     attempts = 0;
                     discover = true;
-                } else if !success
-                    && cfg.auto
+                } else if cfg.auto
                     && !cfg.desktop
                     && target_alive
-                    && let Some(delay) = retry_delay(&state.note, attempts)
+                    && let Some(delay) = restart_delay(&error, attempts)
                 {
-                    if stopped.stats().0 > 0. {
+                    if recorded {
                         fallback = Some((state.target.clone(), stopped));
                     }
-                    attempts += 1;
+                    if !delay.is_zero() {
+                        attempts += 1;
+                    }
+                    failed = hwnd;
                     resume_at = Some(std::time::Instant::now() + delay);
                     discover = false;
                 } else {
@@ -652,6 +735,7 @@ fn run_in(
         if look
             && session.is_none()
             && let Some(path) = windows::fullscreen_app()
+            && !crate::catalog::is_other_app(&path)
             && !armed
                 .as_ref()
                 .is_some_and(|cfg| cfg.games().any(|g| windows::same_path(g, &path)))
@@ -674,7 +758,11 @@ fn run_in(
             missing_since = None;
         }
         if let Some(deadline) = resume_at {
-            discover = std::time::Instant::now() >= deadline;
+            discover = std::time::Instant::now() >= deadline
+                || armed
+                    .as_ref()
+                    .and_then(windows::find)
+                    .is_some_and(|(hwnd, _)| hwnd != failed);
             if discover {
                 resume_at = None;
             }
@@ -827,6 +915,20 @@ fn retry_is_bounded_and_respects_user_and_system_denials() {
         );
     }
     assert_eq!(retry_delay("0x887A0005", 3), None);
+    // Automatic replay stays on unless only the user can fix the cause.
+    for note in [
+        "(0x80070005)",
+        "(0x800704C7)",
+        "(0x80070422)",
+        "(0xC00D5212)",
+    ] {
+        assert_eq!(restart_delay(note, 0), None);
+    }
+    assert_eq!(restart_delay(RESIZED, 9), Some(Duration::ZERO));
+    assert_eq!(restart_delay("0x887A0005", 1), Some(Duration::from_secs(2)));
+    for (note, attempts) in [("0x887A0005", 3), ("(0x80070057)", 0), ("", 40)] {
+        assert_eq!(restart_delay(note, attempts), Some(Duration::from_secs(30)));
+    }
 }
 #[test]
 fn save_notices_are_explicit() {
@@ -970,7 +1072,9 @@ fn game_window() {
         core::w,
     };
     let null = std::ptr::null_mut();
+    let small = std::env::var_os("SYNXCLIP_TEST_SMALL_START").is_some();
     unsafe {
+        let screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let hwnd = CreateWindowExW(
             WS_EX_NOACTIVATE,
             w!("STATIC"),
@@ -978,8 +1082,8 @@ fn game_window() {
             WS_POPUP,
             0,
             0,
-            GetSystemMetrics(SM_CXSCREEN),
-            GetSystemMetrics(SM_CYSCREEN),
+            if small { 640 } else { screen.0 },
+            if small { 480 } else { screen.1 },
             null,
             null,
             null,
@@ -996,6 +1100,17 @@ fn game_window() {
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         for i in 0..900u32 {
+            if small && i == 120 {
+                SetWindowPos(
+                    hwnd,
+                    null,
+                    0,
+                    0,
+                    screen.0,
+                    screen.1,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                );
+            }
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, null, 0, 0, PM_REMOVE) != 0 {
                 DispatchMessageW(&msg);
@@ -1010,20 +1125,22 @@ fn game_window() {
         }
     }
 }
-#[test]
-#[ignore = "Windows hardware encoder and desktop required"]
-fn a_game_missing_from_every_launcher_is_recorded() {
+/// Records a stand-in game. Returns its saved clips, oldest first.
+#[cfg(test)]
+fn record_test_game(name: &str, small: bool) -> Vec<std::path::PathBuf> {
     let dir = std::env::current_dir()
         .unwrap()
-        .join(format!("target/unlisted-{}", std::process::id()));
+        .join(format!("target/{name}-{}", std::process::id()));
     let game = dir.join("ShooterGame/Binaries/Win64/VALORANT-Win64-Shipping.exe");
     let output = dir.join("clips");
     std::fs::create_dir_all(game.parent().unwrap()).unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), &game).unwrap();
-    let mut child = std::process::Command::new(&game)
-        .args(["engine::game_window", "--exact", "--ignored"])
-        .spawn()
-        .unwrap();
+    let mut command = std::process::Command::new(&game);
+    command.args(["engine::game_window", "--exact", "--ignored"]);
+    if small {
+        command.env("SYNXCLIP_TEST_SMALL_START", "1");
+    }
+    let mut child = command.spawn().unwrap();
 
     let (tx, rx) = mpsc::channel();
     let app = rune::AppSpec::without_init("Smoke", (1280., 800.), crate::ui::view)
@@ -1052,21 +1169,66 @@ fn a_game_missing_from_every_launcher_is_recorded() {
     };
     // The engine asks this about the foreground window, which a test must not
     // take from the user.
-    let found = windows::covering_app(hwnd).unwrap();
-    assert!(windows::same_path(&found, &game) && crate::catalog::is_game(&found));
-    tx.send(Command::Detected(vec![found])).unwrap();
+    assert!(crate::catalog::is_game(&game));
+    match windows::covering_app(hwnd) {
+        Some(found) => assert!(windows::same_path(&found, &game)),
+        None => assert!(small, "the full screen window was not recognized"),
+    }
+    tx.send(Command::Detected(vec![game])).unwrap();
     wait(ReplayIndicator::Buffering);
-    thread::sleep(Duration::from_secs(3));
+    // The small window grows after two seconds and settles for two more.
+    thread::sleep(Duration::from_secs(if small { 8 } else { 3 }));
     tx.send(Command::TestHotkey).unwrap();
     thread::sleep(Duration::from_secs(2));
     child.kill().unwrap();
     child.wait().unwrap();
     wait(ReplayIndicator::Waiting);
+    // The player saves just after the game closed.
+    tx.send(Command::TestHotkey).unwrap();
+    thread::sleep(Duration::from_secs(2));
     tx.send(Command::Quit).unwrap();
     worker.join().unwrap();
-    let files: Vec<_> = std::fs::read_dir(output).unwrap().flatten().collect();
-    assert_eq!(files.len(), 1);
-    let name = files[0].file_name().into_string().unwrap();
-    assert!(name.starts_with("VALORANT - Replay-"), "{name}");
-    eprintln!("{}", files[0].path().display());
+    let mut files: Vec<_> = std::fs::read_dir(output)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    files.sort();
+    files
+}
+#[test]
+#[ignore = "Windows hardware encoder and desktop required"]
+fn a_game_missing_from_every_launcher_is_recorded() {
+    let files = record_test_game("unlisted", false);
+    assert_eq!(files.len(), 2, "one save while playing, one after closing");
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("VALORANT - Replay-"), "{name}");
+    }
+}
+#[test]
+#[ignore = "Windows hardware encoder, desktop and ffprobe required"]
+fn a_clip_follows_the_final_window_size() {
+    let files = record_test_game("resized", true);
+    assert_eq!(files.len(), 2);
+    let size = std::process::Command::new("ffprobe.exe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&files[1])
+        .output()
+        .unwrap();
+    let size = String::from_utf8(size.stdout).unwrap();
+    let screen = unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    assert_eq!(
+        size.lines().next(),
+        Some(&*format!("{},{}", screen.0, screen.1))
+    );
 }
